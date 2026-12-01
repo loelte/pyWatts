@@ -1,4 +1,5 @@
 import gzip
+import struct
 import zipfile
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -10,16 +11,23 @@ from fit_tool.profile.messages.event_message import EventMessage
 from fit_tool.profile.messages.file_id_message import FileIdMessage
 from fit_tool.profile.messages.record_message import RecordMessage
 from fit_tool.profile.messages.session_message import SessionMessage
-from fit_tool.profile.profile_type import Event, EventType, FileType, Manufacturer, Sport
+from fit_tool.profile.profile_type import (
+    Event,
+    EventType,
+    FileType,
+    Manufacturer,
+    Sport,
+    SubSport,
+)
 
 from pywatts import platform
 from pywatts.core.workout import Steady, Workout
 from pywatts.storage import db, import_files
 from pywatts.storage import repo as r
 from pywatts.storage.fit_export import export_fit
-from pywatts.storage.fit_import import NotCycling, parse_fit
+from pywatts.storage.fit_import import parse_fit, sport_of
 from pywatts.storage.import_files import read_files
-from pywatts.storage.repo import ImportedRide, Repo, Sample, Upload
+from pywatts.storage.repo import ImportedRide, ManualActivity, Repo, Sample, Upload
 
 START = datetime(2025, 3, 1, 12, tzinfo=UTC)
 
@@ -114,14 +122,99 @@ def test_values_are_cleaned():
 
 def test_rejected_files():
     good = make_fit([(0, 100), (1, 100)])
-    with pytest.raises(NotCycling):
-        parse_fit(make_fit([(0, 100)], sport=Sport.RUNNING))
     bad = [b"", b"junk" * 50, good[:-20], make_fit([]), make_fit([(0, 1)], kind=FileType.WORKOUT)]
     for data in bad:
-        with pytest.raises(ValueError) as e:
+        with pytest.raises(ValueError):
             parse_fit(data)
-        assert not isinstance(e.value, NotCycling)
     assert parse_fit(make_fit([(0, 1)], sport=None)).samples  # e.g. crashed recorder
+
+
+def test_sports():
+    run = parse_fit(make_fit([(0, 100)], sport=Sport.RUNNING, maker=Manufacturer.GARMIN))
+    assert (run.sport, run.title) == ("running", "Garmin run")
+    assert parse_fit(make_fit([(0, 1)])).sport == "cycling"
+    # without a session the service's word counts, else it is a ride
+    assert parse_fit(make_fit([(0, 1)], sport=None), "hiking").sport == "hiking"
+    assert parse_fit(make_fit([(0, 1)], sport=None)).sport == "cycling"
+    # the file wins over the service
+    assert parse_fit(make_fit([(0, 1)], sport=Sport.RUNNING), "cycling").sport == "running"
+    cases = {
+        (Sport.E_BIKING, None): "cycling",
+        (Sport.FITNESS_EQUIPMENT, SubSport.INDOOR_CYCLING): "cycling",
+        (Sport.FITNESS_EQUIPMENT, SubSport.TREADMILL): "running",
+        (Sport.FITNESS_EQUIPMENT, SubSport.ELLIPTICAL): "other",
+        (Sport.WALKING, None): "hiking",
+        (Sport.HIKING, None): "hiking",
+        (Sport.CROSS_COUNTRY_SKIING, SubSport.SKATE_SKIING): "skiing",
+        (Sport.ALPINE_SKIING, SubSport.BACKCOUNTRY): "skiing",
+        (Sport.SWIMMING, None): "other",
+        (Sport.GENERIC, None): "other",
+    }
+    for (sport, sub), want in cases.items():
+        assert sport_of(sport.value, sub and sub.value) == want, sport
+    assert sport_of(Sport.GENERIC.value, None, "running") == "running"
+
+
+FIT_START = int(START.timestamp()) - 631065600  # FIT seconds
+
+
+def raw_fit(*records):
+    """A FIT file of hand-made records, with header and CRCs."""
+    from fit_tool.wire.crc import crc16
+
+    body = b"".join(records)
+    head = struct.pack("<BBHI4s", 14, 0x20, 2132, len(body), b".FIT")
+    head += struct.pack("<H", crc16(head))
+    return head + body + struct.pack("<H", crc16(head + body))
+
+
+def definition(local, number, fields, big=False):
+    """fields: (field number, size, base type)."""
+    end = ">" if big else "<"
+    out = struct.pack(f"{end}BBBHB", 0x40 | local, 0, int(big), number, len(fields))
+    return out + b"".join(struct.pack("BBB", *f) for f in fields)
+
+
+def test_layouts_fit_tool_does_not_write():
+    """Big-endian, compressed timestamps, compressed speed, invalid values; one segment after
+    the other."""
+    record = [(253, 4, 0x86), (7, 2, 0x84), (3, 1, 0x02), (4, 1, 0x02), (73, 4, 0x86)]
+    record.append((78, 4, 0x86))
+    compressed = [(7, 2, 0x84), (8, 3, 0x0D), (3, 1, 0x02)]  # no timestamp of its own
+    first = raw_fit(
+        definition(0, 0, [(0, 1, 0x00), (1, 2, 0x84)], big=True),
+        struct.pack(">BBH", 0, 4, Manufacturer.WAHOO_FITNESS.value),
+        definition(1, 20, record, big=True),
+        struct.pack(">BIHBBII", 1, FIT_START, 200, 140, 90, 8000, (100 + 500) * 5),
+        definition(2, 20, compressed),
+        # 0x80 | local 2 | 5 bit offset; 12 bits speed in 1/100 m/s, then distance bits
+        struct.pack("<BH3BB", 0x80 | 2 << 5 | (FIT_START + 1) & 0x1F, 150, 0xF4, 0x51, 0, 0xFF),
+        definition(3, 18, [(5, 1, 0x00)]),
+        struct.pack("<BB", 3, Sport.RUNNING.value),
+    )
+    later = raw_fit(
+        definition(0, 20, [(253, 4, 0x86), (7, 2, 0x84), (6, 2, 0x84), (2, 2, 0x84)]),
+        struct.pack("<BIHHH", 0, FIT_START + 2, 0xFFFF, 0xFFFF, 0xFFFF),
+    )
+    ride = parse_fit(first + later)
+    assert (ride.started_at_utc, ride.sport, ride.title) == (START, "running", "Wahoo run")
+    got = [(s.power, s.cadence, s.hr, s.altitude) for s in ride.samples]
+    assert got == [(200, 90, 140, 100), (150, None, None, None), (None, None, None, None)]
+    assert [s.speed for s in ride.samples] == [pytest.approx(28.8), pytest.approx(18), None]
+    assert segments(ride) == [0, 0, 0]
+
+
+def test_message_objects_of_fit_tool_are_not_built(monkeypatch):
+    """They make a 2 h ride take 25 s, and the GUI starves meanwhile."""
+    from fit_tool import compatibility
+    from fit_tool.fit_file import FitFile
+
+    def slow(*args, **kwargs):
+        raise AssertionError("slow path")
+
+    monkeypatch.setattr(FitFile, "from_bytes", slow)
+    monkeypatch.setattr(compatibility, "project_data_record", slow)
+    assert powers(parse_fit(make_fit([(0, 100), (1, 120)]))) == [100, 120]
 
 
 # --- files ---
@@ -139,7 +232,6 @@ def test_read_files(tmp_path):
         z.writestr("activities/1.fit.gz", gzip.compress(wahoo))
         z.writestr("activities/2.gpx", "x")
         z.writestr("activities/3.fit.gz", b"not gzip")
-        z.writestr("activities.csv", "x")
         z.writestr("run.fit", make_fit([(0, 1)], sport=Sport.RUNNING))
     (tmp_path / "broken.zip").write_bytes(b"x")
     results = list(read_files([tmp_path / "in", tmp_path / "broken.zip", tmp_path / "none.fit"]))
@@ -147,8 +239,8 @@ def test_read_files(tmp_path):
     assert len(results) == 8
     assert by_name["b.FIT"].source == "zwift" and by_name["b.FIT"].ride
     assert by_name["activities/1.fit.gz"].source == "wahoo"
-    assert by_name["activities/2.gpx"].skipped and by_name["run.fit"].skipped
-    for name in ("bad.fit", "activities/3.fit.gz", "broken.zip", "none.fit"):
+    assert by_name["run.fit"].ride.sport == "running" and not by_name["run.fit"].skipped
+    for name in ("bad.fit", "activities/2.gpx", "activities/3.fit.gz", "broken.zip", "none.fit"):
         assert by_name[name].error and not by_name[name].skipped and not by_name[name].ride
 
 
@@ -183,8 +275,13 @@ def make_ride(start=START, seconds=60, power=200):
     return ImportedRide(start, start + timedelta(seconds=seconds), "Ride", samples)
 
 
-def add(repo, ride, external_id=None, sha=None):
-    return repo.import_session(ride, "wahoo", external_id or str(uuid4()), sha or str(uuid4()))
+def add(repo, ride, external_id=None, sha=None, start_days=None):
+    """The outcome; with start_days: the ride moved that many days, and the session id."""
+    if start_days is not None:
+        moved = timedelta(days=start_days)
+        ride = replace(ride, started_at_utc=START + moved, ended_at_utc=ride.ended_at_utc + moved)
+    outcome = repo.import_session(ride, "wahoo", external_id or str(uuid4()), sha or str(uuid4()))
+    return outcome if start_days is None else outcome.session_id
 
 
 def test_import_is_analysed(repo):
@@ -236,8 +333,8 @@ def test_failed_import_leaves_nothing(repo):
     broken = replace(ride, samples=[replace(ride.samples[0], target_w=None)])
     with pytest.raises(Exception, match="target_w"):
         add(repo, broken, "1", "a")
-    with pytest.raises(ValueError):
-        add(repo, replace(ride, samples=[]))
+    with pytest.raises(ValueError, match="duration"):
+        add(repo, replace(ride, samples=[], ended_at_utc=ride.started_at_utc))
     assert repo.list_sessions() == [] and repo.known_imports("wahoo") == set()
     assert add(repo, ride, "1", "a").result == "imported"
 
@@ -263,3 +360,122 @@ def test_upgrade_from_version_2(tmp_path, monkeypatch):
     conn = db.open_db(path)
     assert Repo(conn).list_sessions()[0].source == "pywatts"
     conn.close()
+
+
+@pytest.mark.parametrize("version", [7, 8])  # 8: had the sport column, not the clean-up
+def test_upgrade_imports_skipped_activities(tmp_path, monkeypatch, version):
+    path = tmp_path / "old.db"
+    with monkeypatch.context() as m:
+        m.setattr(db, "MIGRATIONS", db.MIGRATIONS[:version])
+        conn = db.open_db(path)
+        old = Repo(conn)
+        old.skip_import("wahoo", "run")
+        old.set_setting("wahoo_checked", START.isoformat())
+        old.set_setting("wahoo_since", START.isoformat())
+        conn.execute(
+            "INSERT INTO sessions (workout_id, workout_snapshot_json, started_at_utc, ftp_w, "
+            "status) VALUES ('w', '{}', ?, 200, 'completed')",
+            (START.isoformat(),),
+        )
+        conn.commit()
+        conn.close()
+    conn = db.open_db(path)
+    repo = Repo(conn)
+    assert repo.known_imports("wahoo") == set()
+    assert repo.get_setting("wahoo_checked") == "" and repo.get_setting("wahoo_since")
+    assert repo.list_sessions()[0].sport == "cycling"
+    conn.close()
+
+
+def hr_ride(sport="running", hr=150, power=None, seconds=3600):
+    samples = [Sample(float(t), power, None, hr, 0, 10.0) for t in range(seconds)]
+    return replace(make_ride(seconds=seconds), samples=samples, sport=sport)
+
+
+def test_other_sports_get_heart_rate_load_and_no_peaks(repo):
+    repo.set_setting(r.RESTING_HR, "50")
+    repo.set_setting(r.THRESHOLD_HR, "170")
+    # running power is not compared with the FTP of the bike
+    run = repo.get_session(add(repo, hr_ride(hr=170, power=300)).session_id)
+    assert (run.sport, run.np) == ("running", None)
+    assert run.load == pytest.approx(100)
+    assert repo.session_peaks(run.id) == {} and repo.best_peaks() == {}
+    easy = add(repo, hr_ride("hiking", hr=110), start_days=2)
+    assert repo.get_session(easy).load == pytest.approx(25)
+    no_hr = add(repo, hr_ride("skiing", hr=None), start_days=4)
+    assert repo.get_session(no_hr).load is None
+    ride = repo.get_session(add(repo, hr_ride("cycling", hr=170), start_days=6))
+    assert ride.load == pytest.approx(100)  # a ride without power, by heart rate
+
+
+def test_threshold_estimated_from_the_reserve(repo):
+    repo.record_metric(r.RESTING_HR, 50, date(2025, 1, 1))
+    repo.record_metric(r.MAX_HR, 190, date(2025, 1, 1))
+    run = add(repo, hr_ride(hr=round(50 + 0.85 * 140)), start_days=0)
+    assert repo.get_session(run).load == pytest.approx(100)
+
+
+def test_changing_the_sport_of_an_import(repo):
+    sid = add(repo, make_ride(seconds=3600)).session_id
+    assert repo.best_peaks()
+    repo.edit_imported(sid, " Morning run ", "running")
+    row = repo.get_session(sid)
+    assert (row.sport, row.workout.name, row.np) == ("running", "Morning run", None)
+    assert repo.best_peaks() == {}
+    repo.edit_imported(sid, "", "cycling")
+    assert repo.get_session(sid).workout.name == "Morning run"
+    assert repo.best_peaks()[60].watts == 200
+    with pytest.raises(ValueError):
+        repo.edit_imported(sid, "x", "swimming")
+    own = repo.start_session(Workout("W"), 200)
+    with pytest.raises(ValueError):
+        repo.edit_imported(own, "x", "running")
+
+
+def test_manual_activities(repo):
+    repo.set_setting(r.RESTING_HR, "50")
+    repo.set_setting(r.THRESHOLD_HR, "170")
+    hike = ManualActivity("hiking", "  ", START, 7200, 15000, avg_hr=110)
+    sid = repo.add_manual(hike)
+    row = repo.get_session(sid)
+    assert (row.source, row.status, row.sport, row.workout.name) == (
+        "manual",
+        "completed",
+        "hiking",
+        "Hiking",
+    )
+    assert (row.duration_s, row.distance_m, row.ended_at_utc) == (
+        7200,
+        15000,
+        START + timedelta(hours=2),
+    )
+    assert row.manual and row.load == pytest.approx(50)
+    repo.update_manual(sid, replace(hike, title="Run", sport="running", avg_hr=None, effort=10))
+    row = repo.get_session(sid)
+    assert (row.sport, row.workout.name, row.effort, row.avg_hr) == ("running", "Run", 10, None)
+    assert row.load == pytest.approx(200)  # 2 h all out
+    assert repo.get_samples(sid) == []
+    repo.recover_crashed()
+    repo.backfill_analysis()
+    assert repo.get_session(sid).load == pytest.approx(200)
+    # an import of the same activity does not count twice
+    assert add(repo, hr_ride(seconds=7200)).result == "duplicate"
+    imported = add(repo, make_ride(START + timedelta(days=3))).session_id
+    with pytest.raises(ValueError):
+        repo.update_manual(imported, hike)
+    for bad in ({"sport": "golf"}, {"duration_s": 0}, {"effort": 11}, {"avg_hr": 5}):
+        with pytest.raises(ValueError):
+            replace(hike, **bad)
+
+
+def test_heart_rate_load_is_backfilled_once(repo):
+    sid = add(repo, hr_ride(hr=170)).session_id
+    with repo.connection:
+        repo.connection.execute("UPDATE sessions SET load = NULL")
+        repo.connection.execute("DELETE FROM settings WHERE key = ?", (r.ANALYSIS_VERSION,))
+    repo.backfill_analysis()
+    assert repo.get_session(sid).load is not None
+    with repo.connection:
+        repo.connection.execute("UPDATE sessions SET load = NULL")
+    repo.backfill_analysis()  # not again
+    assert repo.get_session(sid).load is None

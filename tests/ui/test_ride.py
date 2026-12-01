@@ -22,9 +22,9 @@ from pywatts.storage.repo import (
     Repo,
 )
 from pywatts.trainer.base import ConnectionState, DeviceInfo, HeartRate, PowerReading, Telemetry
-from pywatts.ui.ride import ConnectDialog, HrDialog, PowerMeterDialog, RidePage, mmss
+from pywatts.ui.ride import ConnectDialog, HrDialog, PowerMeterDialog, RidePage, band, mmss
 from pywatts.ui.ride_controller import RideController
-from pywatts.ui.theme import ZONE_COLORS
+from pywatts.ui.theme import BAND_IN, BAND_OUT, ZONE_COLORS
 
 UP = ConnectionState.CONNECTED
 DOWN = ConnectionState.DISCONNECTED
@@ -447,6 +447,38 @@ def test_bridge_error_shown(env, page):
     env.bridge.go(RETRY)
     env.bridge.error.emit("not connected")
     assert "Ride paused" in page.error_label.text() and "not connected" in page.error_label.text()
+
+
+def test_band():
+    assert [band(v, 100, 5) for v in (94, 95, 100, 105, 106)] == [-1, 0, 0, 0, 1]
+    assert band(None, 100, 5) is None and band(100, None, 5) is None
+
+
+def test_target_tiles_show_the_band(env, page):
+    page.set_workout(Workout("W", [Steady(60, 0.5, cadence=95, hr=150), Sprint(10)]))
+    env.bridge.go(UP)
+    target, rpm, hr = page.target_label, page.target_rpm_label, page.target_hr_label
+    assert hr.text() == "--" and "background" not in target.styleSheet()  # not running
+    page.start_button.click()
+    env.run(2, power=103)  # trainer: cadence 90, heart rate 140
+    assert (target.text(), rpm.text(), hr.text()) == ("100 W", "95 rpm", "150 bpm")
+    for label in (target, rpm, hr):  # bands are inclusive: 90 of 95 rpm, 140 of 150 bpm
+        assert BAND_IN in label.styleSheet() and label.arrow is None
+    env.run(1, power=106)
+    assert BAND_OUT in target.styleSheet() and target.arrow == "▼"
+    env.bridge.telemetry.emit(Telemetry(env.now, 94, 84.0, 30.0, 140))
+    assert target.arrow == "▲" and BAND_OUT in rpm.styleSheet() and rpm.arrow == "▲"
+    env.bridge.hr_go(UP)
+    env.bridge.hr_reading.emit(HeartRate(env.now, 161))  # the strap wins
+    assert BAND_OUT in hr.styleSheet() and hr.arrow == "▼"
+    env.controller.pause()
+    for label in (target, rpm, hr):
+        assert "background" not in label.styleSheet() and label.arrow is None
+    env.controller.resume()
+    env.run(60)
+    assert target.text() == "Open"  # sprint: no target, no band
+    for label in (target, rpm, hr):
+        assert "background" not in label.styleSheet() and label.arrow is None
 
 
 def test_mmss():

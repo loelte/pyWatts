@@ -123,6 +123,7 @@ class ValueLabel(QLabel):
         super().__init__(text)
         self._size = size
         self._color: str | None = None
+        self._arrow: str | None = None
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
@@ -136,6 +137,16 @@ class ValueLabel(QLabel):
         """None: default colors."""
         self._color = color
         self.update()
+
+    @property
+    def arrow(self) -> str | None:
+        return self._arrow
+
+    def set_arrow(self, arrow: str | None) -> None:
+        """Drawn in front of the number (e.g. ▲); not part of text()."""
+        if arrow != self._arrow:
+            self._arrow = arrow
+            self.update()
 
     def _fonts(self) -> tuple[QFont, QFont]:
         number, unit = QFont(self.font()), QFont(self.font())
@@ -156,6 +167,8 @@ class ValueLabel(QLabel):
 
     def paintEvent(self, _event: QPaintEvent | None) -> None:
         value, _, unit = self.text().partition(" ")
+        if self._arrow:
+            value = f"{self._arrow}{value}"
         number_font, unit_font = self._fonts()
         metrics = QFontMetricsF(number_font)
         width = metrics.horizontalAdvance(value)

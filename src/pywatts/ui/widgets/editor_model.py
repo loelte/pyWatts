@@ -13,6 +13,8 @@ from dataclasses import replace
 from uuid import UUID, uuid4
 
 from pywatts.core.workout import (
+    MAX_HR,
+    MIN_HR,
     Block,
     Ramp,
     Repeat,
@@ -99,6 +101,16 @@ def parse_cadence(text: str) -> int | None:
     return int(text)
 
 
+def parse_hr(text: str) -> int | None:
+    """Empty = no target."""
+    text = text.strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"[0-9]{1,3}", text) or not MIN_HR <= int(text) <= MAX_HR:
+        raise EditError(f"Heart rate must be empty or between {MIN_HR} and {MAX_HR} bpm")
+    return int(text)
+
+
 def watts(power: float, ftp_w: int) -> int:
     return round(power * ftp_w)
 
@@ -109,15 +121,16 @@ FIELD_PARSERS = {
     "start": parse_percent,
     "end": parse_percent,
     "cadence": parse_cadence,
+    "hr": parse_hr,
     "count": parse_count,
 }
 
 
 def fields_of(seg: Segment) -> tuple[str, ...]:
     if isinstance(seg, Steady):
-        return ("duration", "power", "cadence")
+        return ("duration", "power", "cadence", "hr")
     if isinstance(seg, Ramp):
-        return ("duration", "start", "end", "cadence")
+        return ("duration", "start", "end", "cadence", "hr")
     if isinstance(seg, Sprint):
         return ("duration",)
     return ("count",)
@@ -128,8 +141,9 @@ def field_text(seg: Segment, name: str) -> str:
         return format_duration(seg.duration_s)
     if name == "count":
         return str(seg.count)
-    if name == "cadence":
-        return "" if seg.cadence is None else str(seg.cadence)
+    if name in ("cadence", "hr"):
+        value = getattr(seg, name)
+        return "" if value is None else str(value)
     return format_percent(getattr(seg, name))
 
 

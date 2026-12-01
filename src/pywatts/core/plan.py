@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from enum import Enum
 
 from pywatts.core.metrics import normalized_power, training_load
+from pywatts.core.sport import CYCLING
 from pywatts.core.workout import Workout, flatten, power_at, total_duration
 
 KINDS = ("indoor", "outdoor", "rest", "note")
@@ -119,6 +120,11 @@ class Ride:
     day: date  # local day of the start
     duration_s: float | None
     load: float | None
+    sport: str = CYCLING  # only rides can fulfil a unit
+
+    @property
+    def cycling(self) -> bool:
+        return self.sport == CYCLING
 
 
 def planned_load(workout: Workout) -> float:
@@ -176,10 +182,10 @@ def match(
     """(unit id, session id) pairs that belong together. All inputs are still unlinked.
 
     Same day, similar duration or load, and each is the other's only best partner: on a tie
-    nothing is linked, because a wrong link is worse than none.
+    nothing is linked, because a wrong link is worse than none. Other sports never match.
     """
     refused = set(rejected)
-    rides = list(rides)
+    rides = [r for r in rides if r.cycling]
     scores: dict[tuple[str, int], float] = {}
     for unit in units:
         if not unit.rideable or unit.skipped:

@@ -60,6 +60,21 @@ NO_VALUE = "--"
 POWER_STEP_W = 10
 COUNTDOWN_S = 10
 COUNTDOWN_MIN_ZONE = 3
+# Bands around a target; the target tile is green inside, red outside (both inclusive)
+POWER_BAND_W = 5
+CADENCE_BAND_RPM = 5
+HR_BAND_BPM = 10
+# what to do when outside: below the band go up, above it come down
+ARROWS = {-1: "▲", 1: "▼"}
+
+
+def band(value: float | None, target: float | None, tolerance: float) -> int | None:
+    """-1 below, 0 inside, +1 above the band target ± tolerance; None without value or target."""
+    if value is None or target is None:
+        return None
+    if abs(value - target) <= tolerance:
+        return 0
+    return 1 if value > target else -1
 
 
 def mmss(seconds: float) -> str:
@@ -341,6 +356,16 @@ class RidePage(QWidget):
         self.target_label = self._tiles["target"][0]
         self.cadence_label = self._tiles["cadence"][0]
         self.target_rpm_label = self._tiles["target_rpm"][0]
+        self.target_hr_label = self._tiles["target_hr"][0]
+        # key -> (value, tile, caption, band); the band colors the target tile
+        self._targets = {
+            key: (*self._tiles[key], heads[key], tolerance)
+            for key, tolerance in (
+                ("target", POWER_BAND_W),
+                ("target_rpm", CADENCE_BAND_RPM),
+                ("target_hr", HR_BAND_BPM),
+            )
+        }
         self.hr_label, self._hr_tile = self._tiles["hr"]
         self.hr_caption = heads["hr"]
         self.time_left_label = self._tiles["time_left"][0]
@@ -631,12 +656,15 @@ class RidePage(QWidget):
             self.target_label.setText("Open" if runner.open_mode else f"{runner.target_w} W")
             rpm = runner.target_rpm
             self.target_rpm_label.setText(NO_VALUE if rpm is None else f"{rpm} rpm")
+            bpm = runner.target_hr
+            self.target_hr_label.setText(NO_VALUE if bpm is None else f"{bpm} bpm")
             self.time_left_label.setText(_countdown(runner.remaining_s))
             self.block_left_label.setText(_countdown(runner.block_remaining_s))
             self.ride_time_label.setText(mmss(runner.ride_s))
         else:
             self.target_label.setText(NO_VALUE)
             self.target_rpm_label.setText(NO_VALUE)
+            self.target_hr_label.setText(NO_VALUE)
             self.time_left_label.setText(mmss(blocks[-1].t1) if blocks else NO_VALUE)
             self.block_left_label.setText(NO_VALUE)
             self.ride_time_label.setText(mmss(0))
@@ -755,6 +783,27 @@ class RidePage(QWidget):
             )
         else:
             self.speed_label.setText(text(speed, "km/h", digits=1))
+        self._show_targets(tel)
+
+    def _show_targets(self, tel: Telemetry | None) -> None:
+        """Target tiles: green inside the band, red outside with an arrow saying what to do."""
+        runner = self._controller.runner
+        running = runner is not None and runner.state is RunnerState.RUNNING
+        pairs: dict[str, tuple[float | None, float | None]] = {}
+        if running:
+            pairs = {
+                "target": (
+                    tel.power_w if tel else None,
+                    None if runner.open_mode else runner.target_w,
+                ),
+                "target_rpm": (tel.cadence_rpm if tel else None, runner.target_rpm),
+                "target_hr": (self._controller.latest_hr, runner.target_hr),
+            }
+        for key, (label, tile, caption, tolerance) in self._targets.items():
+            where = band(*pairs.get(key, (None, None)), tolerance)
+            color = None if where is None else theme.BAND_IN if where == 0 else theme.BAND_OUT
+            self._paint_tile(label, caption, tile, TILES[key], color)
+            label.set_arrow(ARROWS.get(where))
 
     def _show_hr(self, bpm: int | None) -> None:
         self.hr_label.setText(NO_VALUE if bpm is None else f"{bpm} bpm")
@@ -765,13 +814,22 @@ class RidePage(QWidget):
         zone = self._power_zones.zone_of(watts) if watts is not None else None
         self._paint_zone(self.power_label, self.power_caption, self._power_tile, "Power", zone)
 
-    @staticmethod
+    @classmethod
     def _paint_zone(
-        label: ValueLabel, caption: QLabel, tile: QFrame, name: str, zone: int | None
+        cls, label: ValueLabel, caption: QLabel, tile: QFrame, name: str, zone: int | None
     ) -> None:
-        caption.setText(name if zone is None else f"{name}  ·  Z{zone}")
-        style = "" if zone is None else f"background: {theme.ZONE_COLORS[zone]};"
-        if style != label.styleSheet():  # the whole tile shows the zone
+        text = name if zone is None else f"{name}  ·  Z{zone}"
+        cls._paint_tile(
+            label, caption, tile, text, None if zone is None else theme.ZONE_COLORS[zone]
+        )
+
+    @staticmethod
+    def _paint_tile(
+        label: ValueLabel, caption: QLabel, tile: QFrame, text: str, color: str | None
+    ) -> None:
+        caption.setText(text)
+        style = "" if color is None else f"background: {color};"
+        if style != label.styleSheet():  # the whole tile shows the color
             label.setStyleSheet(style)
             label.set_color(theme.ON_ZONE if style else None)
             caption.setStyleSheet(f"color: {theme.ON_ZONE};" if style else "")

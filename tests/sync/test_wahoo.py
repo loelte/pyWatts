@@ -268,9 +268,9 @@ def test_page(make, store, server):
         )
     ]
     page = make(store).page(1, None)
-    assert [(r.external_id, r.cycling) for r in page.rides] == [
-        ("1", True),
-        ("2", False),
+    assert [(r.external_id, r.sport) for r in page.rides] == [
+        ("1", "cycling"),
+        ("2", "running"),
         ("3", None),
     ]
     assert page.rides[0].ref == CDN and page.rides[0].title == "A" and not page.more

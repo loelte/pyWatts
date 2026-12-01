@@ -361,3 +361,18 @@ def test_sprint_is_open_mode():
     assert not rig.r.open_mode and rig.r.next_block is None
     rig.tick()
     assert rig.take()[-1] == 110
+
+
+def test_target_hr_follows_the_block():
+    rig = Rig(Steady(10, 0.5, 90, 140), Ramp(10, 0.5, 0.8), Sprint(5))
+    r = rig.r
+    assert r.target_hr is None  # idle
+    r.start()
+    assert (r.target_hr, r.target_rpm) == (140, 90)
+    rig.tick(n=10)
+    assert r.target_hr is None
+    r.pause()
+    rig.tick()
+    assert r.state is PAUSED and r.target_hr is None
+    r.stop()
+    assert r.target_hr is None

@@ -1,10 +1,11 @@
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from pywatts.core.workout import Steady, Workout
 from pywatts.storage.db import open_db
-from pywatts.storage.repo import Repo, Sample
+from pywatts.storage.repo import ImportedRide, ManualActivity, Repo, Sample
 from pywatts.ui.history import HistoryPage, sanitize_filename
 
 
@@ -37,9 +38,10 @@ def test_list_and_detail(repo, page):
     add(repo, "in progress", finish=False)
     page.refresh()
     assert page.table.rowCount() == 1
-    cells = [page.table.item(0, c).text() for c in range(6)]
-    assert cells[1] == "A/B: test" and cells[3:] == ["200", "12", "completed"]
-    assert cells[2] in ("00:59", "01:00")
+    cells = [page.table.item(0, c).text() for c in range(8)]
+    assert cells[1:3] == ["Cycling", "A/B: test"]
+    assert cells[4:] == ["0.5 km", "200", "2", "completed"]
+    assert cells[3] in ("00:59", "01:00")
     assert not page.export_button.isEnabled()
     page.table.selectRow(0)
     text = page.summary_label.text()
@@ -226,3 +228,213 @@ def test_window_never_covers_the_taskbar():
     rect = fitted(SIZE, frame, beside)
     assert rect.size() == SIZE and beside.contains(rect.marginsAdded(frame))
     assert fitted(QSize(400, 300), frame, small).size() == QSize(400, 300)
+
+
+START = datetime(2026, 3, 1, 9, tzinfo=UTC)
+
+
+def import_run(repo, sport="running", seconds=600):
+    samples = [Sample(float(t), 250, 85.0, 150, 0, 12.0) for t in range(seconds)]
+    ride = ImportedRide(
+        START, START + timedelta(seconds=seconds), "Garmin run", samples, sport=sport
+    )
+    return repo.import_session(ride, "garmin", "1", "sha").session_id
+
+
+def test_other_sports_and_filter(repo, page):
+    add(repo)
+    run = import_run(repo)
+    page.refresh()
+    assert page.table.rowCount() == 2
+    row = [s.id for s in page._sessions].index(run)
+    assert page.table.item(row, 1).text() == "Running"
+    assert page.table.item(row, 5).text() == "--"  # running power is not shown as watts
+    page.table.selectRow(row)
+    text = page.summary_label.text()
+    assert "Running" in text and "2.0 km" in text and "5:00 /km" in text
+    assert "Avg HR 150 bpm" in text and "FTP" not in text
+    assert not page.export_button.isEnabled() and not page.peaks.isVisibleTo(page)
+    assert page.edit_button.isEnabled()
+    page.sport_filter.set_selected({"cycling"}, emit=True)
+    assert page.table.rowCount() == 1 and page._sessions[0].cycling
+    page.table.selectRow(0)
+    assert page.export_button.isEnabled() and not page.edit_button.isEnabled()
+    page.sport_filter.set_selected({"hiking"}, emit=True)
+    assert page.table.rowCount() == 0
+
+
+def test_change_sport_of_an_import(repo, page):
+    run = import_run(repo, sport="other")
+    page.refresh()
+    page.table.selectRow(0)
+    page.ask_activity = lambda s: ManualActivity("skiing", "Tour", s.started_at_utc, 60)
+    page.edit_button.click()
+    row = repo.get_session(run)
+    assert (row.sport, row.workout.name) == ("skiing", "Tour")
+    assert page.table.item(0, 1).text() == "Skiing"
+
+
+def test_import_without_samples(repo, page):
+    """E.g. listed in a Strava export without a file: no export, its numbers are shown."""
+    ride = ImportedRide(
+        START,
+        START + timedelta(hours=2),
+        "Ride",
+        [],
+        duration_s=3600,
+        distance_m=30000,
+        avg_hr=150,
+    )
+    sid = repo.import_session(ride, "file", "sha256:x", "x").session_id
+    load = repo.get_session(sid).load
+    assert load and repo.get_session(sid).duration_s == 3600
+    page.refresh()
+    page.table.selectRow(0)
+    text = page.summary_label.text()
+    assert "30.0 km" in text and "30.0 km/h" in text and "Avg HR 150 bpm" in text
+    assert not page.export_button.isEnabled() and page.edit_button.isEnabled()
+    page.ask_activity = lambda s: ManualActivity("running", "Run", s.started_at_utc, 60)
+    page.edit_button.click()
+    row = repo.get_session(sid)
+    assert (row.sport, row.load, row.duration_s) == ("running", load, 3600)
+    assert page.errors == []
+
+
+def test_add_and_edit_by_hand(repo, page):
+    page.sport_filter.set_selected({"cycling"}, emit=True)
+    hike = ManualActivity("hiking", "Hill", START, 5400, 12000, None, 6)
+    page.ask_activity = lambda _s: hike
+    page.add_button.click()
+    assert "hiking" in page.sport_filter.selected()  # the new one is shown
+    (session,) = page._sessions
+    assert page.selected_session() == session and session.manual
+    assert page.table.item(0, 7).text() == "by hand"
+    text = page.summary_label.text()
+    assert "Entered by hand" in text and "Effort 6/10" in text and "12.0 km" in text
+    assert not page.export_button.isEnabled() and page.edit_button.isEnabled()
+    page.ask_activity = lambda s: ManualActivity("running", "Run", s.started_at_utc, 1800)
+    page.edit_button.click()
+    assert repo.get_session(session.id).sport == "running"
+    assert repo.get_session(session.id).load is None  # neither heart rate nor effort
+    page.ask_activity = lambda _s: None
+    page.edit_button.click()
+    assert repo.get_session(session.id).workout.name == "Run"
+
+
+def test_activity_dialog(qtbot):
+    from pywatts.ui.widgets.activity_dialog import ActivityDialog
+
+    dialog = ActivityDialog(imperial=True)
+    qtbot.addWidget(dialog)
+    dialog.sport.setCurrentIndex(dialog.sport.findData("running"))
+    dialog.distance.setValue(5)
+    dialog.hr.setValue(150)
+    activity = dialog.activity()
+    assert activity.sport == "running" and activity.duration_s == 3600
+    assert activity.distance_m == pytest.approx(5 * 1609.344)
+    assert (activity.avg_hr, activity.effort) == (150, 5)
+    dialog.hr.setValue(10)
+    dialog.buttons.accepted.emit()
+    assert dialog.message.text() and dialog.result() == 0
+
+
+# --- loading ---
+
+
+class _Spy:
+    """Counts the calls of some repo methods."""
+
+    def __init__(self, repo, *names):
+        self.calls = {name: 0 for name in names}
+        for name in names:
+            real = getattr(repo, name)
+
+            def wrapped(*args, _real=real, _name=name, **kwargs):
+                self.calls[_name] += 1
+                return _real(*args, **kwargs)
+
+            setattr(repo, name, wrapped)
+
+
+def test_built_only_when_shown(repo, qtbot):
+    add(repo)
+    spy = _Spy(repo, "list_sessions", "get_samples", "best_peaks")
+    page = HistoryPage(repo)
+    qtbot.addWidget(page)
+    assert spy.calls == {"list_sessions": 0, "get_samples": 0, "best_peaks": 0}
+    assert page.table.rowCount() == 0
+    with qtbot.waitExposed(page):
+        page.show()
+    assert page.table.rowCount() == 1 and spy.calls["list_sessions"] == 1
+
+
+def test_tab_switch_keeps_the_shown_ride(repo, qtbot):
+    from PyQt6.QtWidgets import QHeaderView
+
+    add(repo)
+    add(repo, "second")
+    spy = _Spy(repo, "get_samples", "best_peaks")
+    page = HistoryPage(repo)
+    qtbot.addWidget(page)
+    with qtbot.waitExposed(page):
+        page.show()
+    page.table.selectRow(0)
+    page.table.selectRow(1)
+    assert spy.calls == {"get_samples": 2, "best_peaks": 1}  # best power read once
+    item = page.table.item(1, 0)
+    page.hide()
+    page.show()  # same rows: nothing is read again
+    assert spy.calls["get_samples"] == 2 and page.table.item(1, 0) is item
+    header = page.table.horizontalHeader()
+    assert header.sectionResizeMode(0) == QHeaderView.ResizeMode.ResizeToContents
+    assert header.sectionResizeMode(2) == QHeaderView.ResizeMode.Stretch
+    page.hide()
+    add(repo, "third")  # e.g. imported meanwhile
+    spy.calls = dict.fromkeys(spy.calls, 0)  # finishing the ride reads its samples
+    page.show()
+    assert page.table.rowCount() == 3 and spy.calls["get_samples"] == 1
+    assert page.selected_session().workout.name == "A/B: test"
+    page.hide()
+    repo.set_setting("units", "imperial")
+    page.show()
+    assert page.table.item(0, 4).text() == "0.3 mi"
+    page.refresh()  # always rebuilds
+    assert spy.calls == {"get_samples": 3, "best_peaks": 3}
+
+
+# --- chart range ---
+
+
+def _chart_samples(power):
+    return [Sample(float(t), power, None, 140, 0, 30.0) for t in range(0, 3601, 10)]
+
+
+@pytest.mark.parametrize("power", [None, 200])
+def test_chart_x_covers_the_ride(qtbot, power):
+    from PyQt6.QtWidgets import QApplication
+
+    from pywatts.ui.widgets.ride_chart import RideChart
+
+    chart = RideChart()
+    qtbot.addWidget(chart)
+    chart.resize(800, 400)
+    with qtbot.waitExposed(chart):
+        chart.show()
+    chart.set_samples(_chart_samples(power), has_target=False)
+    QApplication.processEvents()
+
+    def covered():
+        lo, hi = chart._left.viewRange()[0]
+        return lo <= 0 and 60 <= hi < 65 and lo > -5
+
+    assert covered()
+    if power is not None:
+        chart.set_side("power", "right")
+        QApplication.processEvents()
+        assert all(chart.side(k) == "right" for k in chart.shown())
+        assert covered()
+    chart._left.setXRange(10, 20, padding=0)  # zoomed in, then the "A" button
+    chart.plot.getPlotItem().autoBtn.clicked.emit(chart.plot.getPlotItem().autoBtn)
+    assert covered()
+    lo, hi = chart._right.viewRange()[1]
+    assert lo <= 30 <= hi  # speed fitted on the right

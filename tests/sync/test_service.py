@@ -277,14 +277,14 @@ def write_rides(repo, folder, count):
 def test_import(qtbot, repo, strava, make, tmp_path):
     write_rides(repo, tmp_path, 3)
     (tmp_path / "bad.fit").write_bytes(b"x")
-    (tmp_path / "a.gpx").write_bytes(b"x")
+    (tmp_path / "a.gpx").write_bytes(b"x")  # read now, and broken
     service = make(strava)
     service.set_auto_upload(True)
     with qtbot.waitSignal(service.import_finished) as done:
         assert service.import_files([tmp_path])
         assert not service.import_files([tmp_path])
     s = done.args[0]
-    assert (s.imported, s.duplicates, s.skipped, len(s.errors)) == (3, 0, 1, 1)
+    assert (s.imported, s.duplicates, s.skipped, len(s.errors)) == (3, 0, 0, 2)
     with qtbot.waitSignal(service.import_finished) as done:
         assert service.import_files([tmp_path])
     assert (done.args[0].imported, done.args[0].duplicates) == (0, 3)
@@ -323,9 +323,9 @@ def test_decoding_waits_for_the_ride_to_end(qtbot, repo, rides, make, tmp_path, 
     decoded = []
     real = import_files.read_bytes
 
-    def spy(name, data):
+    def spy(name, data, sport=None):
         decoded.append(name)
-        return real(name, data)
+        return real(name, data, sport)
 
     monkeypatch.setattr(import_files, "read_bytes", spy)
     service = make(None)

@@ -159,6 +159,22 @@ def test_cadence_target_roundtrip_and_validation():
             Steady(60, 0.5, bad)
 
 
+def test_hr_target_roundtrip_and_validation():
+    w = Workout(
+        "h",
+        [Steady(60, 0.5, hr=140), Ramp(60, 0.5, 0.8, 90, 250), Repeat(2, [Steady(30, 1.0, hr=30)])],
+    )
+    assert from_json(to_json(w)).segments == w.segments
+    assert [b.hr for b in flatten(w)] == [140, 250, 30, 30]
+    assert [b.cadence for b in flatten(w)][:2] == [None, 90]
+    assert "hr" not in to_json(Workout("x", [Steady(60, 0.5)]))  # old files stay the same
+    for bad in (0, 29, 251, 140.5, True, "140"):
+        with pytest.raises(ValueError):
+            Steady(60, 0.5, hr=bad)
+        with pytest.raises(ValueError):
+            Ramp(60, 0.5, 0.6, hr=bad)
+
+
 def test_sprint():
     w = Workout("s", [Sprint(15), Repeat(2, [Sprint(5), Steady(10, 0.5, 90)])])
     assert from_json(to_json(w)) == w

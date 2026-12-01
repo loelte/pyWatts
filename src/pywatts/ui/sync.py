@@ -27,10 +27,13 @@ from pywatts.ui.widgets.common import GAP, page_layout, text_label
 from pywatts.ui.widgets.source_box import GarminBox, WahooBox
 
 IMPORT_NOTE = (
-    "Cycling activities from .fit files, folders or .zip archives. Rides already in the history "
-    "are skipped. Training load uses the FTP logged for the day of the ride, so log older FTP "
-    "values in Progress first."
+    "Rides, runs, hikes and other activities from .fit, .gpx and .tcx files, folders or .zip "
+    "archives, such as Strava's data export (activities without a file come from its list). "
+    "Activities already in the history are skipped. Training load uses the FTP and heart rates "
+    "logged for the day of the activity, so log older values in Progress first."
 )
+
+FILE_FILTER = "Activities (*.fit *.fit.gz *.gpx *.gpx.gz *.tcx *.tcx.gz *.zip);;All files (*)"
 
 RIDER_NOTE = (
     "Fetched and imported rides go into the history of {name}, uploads to the Strava account "
@@ -203,9 +206,7 @@ class SyncPage(QWidget):
     # --- overridable dialogs ---
 
     def choose_files(self) -> list[Path]:
-        names, _ = QFileDialog.getOpenFileNames(
-            self, "Import rides", str(Path.home()), "Rides (*.fit *.fit.gz *.zip);;All files (*)"
-        )
+        names, _ = QFileDialog.getOpenFileNames(self, "Import rides", str(Path.home()), FILE_FILTER)
         return [Path(n) for n in names]
 
     def choose_folder(self) -> list[Path]:

@@ -128,7 +128,7 @@ def test_progress_table_and_log(progress, repo, qtbot):
     assert cells[:3] == ["3 s", "240 W", "3.00"] and cells[4] == "240 W"
     assert progress.peaks.item(12, 0).text() == "60 min"
     assert progress.peaks.item(12, 1).text() == "--"
-    assert "1 rides" in progress.volume.text()
+    assert "1 ride " in progress.volume.text()
 
     assert progress.value.value() == 80
     progress.value.setValue(79.5)
@@ -418,7 +418,7 @@ def test_smoothed_moving_average_and_last_average(qtbot):
     assert plot._average.value() == 85.0  # the last 4 full weeks
     assert plot._average.label.format == "last 4-week average load: 85"
     assert plot.legend.text() == (
-        "Green: 4-week moving average    Dashed: last 4-week average load"
+        "White: 4-week moving average    Dashed: last 4-week average load"
     )
     texts = [e.text for e in plot.legend_entries()]
     assert texts == ["Load per week", "4-week moving average", "Last 4-week average load"]
@@ -436,7 +436,7 @@ def test_distance_of_older_rides_is_filled_by_the_migration(tmp_path, monkeypatc
 
     path = tmp_path / "old.db"
     with monkeypatch.context() as m:
-        m.setattr(db, "MIGRATIONS", db.MIGRATIONS[:-1])
+        m.setattr(db, "MIGRATIONS", db.MIGRATIONS[:6])  # before distance_m
         old = open_db(path)
         sid = Repo(old).start_session(Workout("W", [Steady(60, 1)]), 200)
         Repo(old).add_samples(sid, [Sample(float(t), 200, None, None, 0, 18.0) for t in range(60)])

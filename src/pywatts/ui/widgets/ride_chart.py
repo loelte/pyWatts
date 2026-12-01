@@ -57,6 +57,10 @@ class RideChart(QWidget):
         for axis in ("left", "bottom", "right"):
             item.getAxis(axis).enableAutoSIPrefix(False)
         self._legend = self.plot.addLegend()
+        # "A" button: back to our view, not pyqtgraph's (an empty left view ranges x 0..1)
+        item.autoBtn.clicked.disconnect()
+        item.autoBtn.clicked.connect(self._reset_view)
+        self._x: tuple[float, float] | None = None  # minutes of the first and last sample
 
         self.curves: dict[str, pg.PlotDataItem] = {}
         self.checkboxes: dict[str, QCheckBox] = {}
@@ -106,6 +110,7 @@ class RideChart(QWidget):
     # --- public ---
     def set_samples(self, samples: list[Sample], has_target: bool = True) -> None:
         minutes = [s.t / 60 for s in samples]
+        self._x = (minutes[0], max(minutes[-1], minutes[0] + 1)) if minutes else None
         for ch in CHANNELS:
             values = [ch.value(s) for s in samples] if has_target or ch.key != "target" else []
             self._has_data[ch.key] = any(v is not None for v in values)
@@ -162,6 +167,18 @@ class RideChart(QWidget):
             self.plot.setLabel(axis, " / ".join(units))
         right_used = any(self._side[k] == RIGHT for k in shown)
         self.plot.getPlotItem().getAxis(RIGHT).setVisible(right_used)
-        self._left.enableAutoRange()
-        self._right.enableAutoRange()
+        self._reset_view()
+
+    def _reset_view(self) -> None:
+        """y fitted on both sides; x the whole ride, also if nothing is on the left (its
+        auto range would show 0..1: the right view only follows its x)."""
+        self._left.enableAutoRange(axis=pg.ViewBox.YAxis)
+        self._right.enableAutoRange(axis=pg.ViewBox.YAxis)
+        if self._x is None:
+            self._left.enableAutoRange(axis=pg.ViewBox.XAxis)
+        else:
+            self._left.setXRange(*self._x, padding=0.02)
         self._sync_views()
+        item = self.plot.getPlotItem()
+        if item.autoBtn is not None:
+            item.autoBtn.hide()

@@ -1,6 +1,7 @@
 """Zwift .zwo import/export (SteadyState, Warmup, Cooldown, Ramp, IntervalsT).
 
 FreeRide and MaxEffort (both without ERG) become Sprint; Sprint is written as FreeRide.
+ZWO has no heart rate target: export drops it.
 """
 
 from __future__ import annotations

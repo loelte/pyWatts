@@ -1,7 +1,7 @@
 # pyWatts - indoor trainer ERG app
 
 Python >=3.11, PyQt6, pyqtgraph, bleak, platformdirs, sqlite3, fit-tool, pytest(-qt), ruff.
-Scope: workout editor, ERG rides over FTMS/BLE, HR straps, BLE power meters, history, profile, progress, Strava upload, ride import (files; Wahoo and Garmin, automatic), training plan with AI coach. No video, other cloud, ANT+. Riders on one device: own data, shared library that everyone may edit, no passwords.
+Scope: workout editor, ERG rides over FTMS/BLE, HR straps, BLE power meters, history, profile, progress, Strava upload, ride import (files; Wahoo and Garmin, automatic), other sports (imported or entered by hand; history, progress and calendar only), training plan with AI coach. No video, other cloud, ANT+. Riders on one device: own data, shared library that everyone may edit, no passwords.
 
 ## Commands (venv in .venv; POSIX: .venv/bin/python)
 - `.venv\Scripts\python -m pip install -e .[dev]`
@@ -13,9 +13,10 @@ Scope: workout editor, ERG rides over FTMS/BLE, HR straps, BLE power meters, his
 ## Architecture
 - `core/` workout, zwo, runner, metrics, zones. Imports NO Qt, bleak, sqlite, nor other pywatts packages.
   `core/plan.py`: units, status, matching with rides, planned load (pure).
+  `core/sport.py`: SPORTS (cycling, running, hiking, skiing, other), labels.
   `core/power_match.py`: TrainerControl between Runner and bridge, corrects the target (off by default).
 - `trainer/` base (Protocol), ftms (bleak), sensor (base of hr and power), cycling_power (0x2A63 parser, pure), radio, fake (simulator), thread (TrainerBridge). Only thread.py uses Qt.
-- `storage/` db, repo (+SessionRecorder), profile (rider + zones), fit_export, fit_import, import_files. Imports core only; no Qt.
+- `storage/` db, repo (+SessionRecorder), profile (rider + zones), fit_export, fit_import, xml_import (GPX/TCX), strava_export (activities.csv), track (1 Hz resampling), import_files. Imports core only; no Qt.
   `storage/riders.py`: list, add, remove riders (`<stem>-riders/<id>.db`, table library.riders).
   `storage/plan_repo.py`: plans, units, ride links, undo log; shares Repo's connection.
 - `sync/` strava + oauth + wahoo + garmin + base (httpx, keyring; no Qt), thread (SyncBridge), service (rules, the only Repo user), gui_gc. Imports storage/core, not ui.
@@ -39,12 +40,14 @@ Scope: workout editor, ERG rides over FTMS/BLE, HR straps, BLE power meters, his
 - `SettingsPage(repo, bridge)`: signal `settings_changed()`
 - `RideController(repo, bridge, clock=time.monotonic, parent=None)` QObject: `load(workout)`, `start/pause/resume/skip/extend/stop()`, `runner`, 1 Hz QTimer calling public `tick()`; signals `updated()`, `state_changed(object)`, `session_finished(int)`, `error(str)`
 - `RidePage(repo, bridge, controller)`: `set_workout(workout)`; `ConnectDialog(repo, bridge)`, HrDialog, PowerMeterDialog. Its top bar must fit a 1366 px screen: keep texts short.
+  Target tiles (power, cadence, HR; segments carry optional `cadence` rpm and `hr` bpm, ZWO drops hr) are green inside ±5 W / ±5 rpm / ±10 bpm, red outside with an arrow saying what to do (▲ below), only while running; live tiles keep zone colors.
 - `RideController.reload_settings()`: power matching, also during a ride; `match_offset_w`
 - `SyncPage(service)` with `ui/widgets/source_box.py` per service; `MainWindow(..., sync=None)` and `HistoryPage(repo, sync=None)` work without sync.
 - `PlanPage(repo, plans, coach_panel=None)`: `ride_requested(Workout, unit_id)`, `workout_requested(UUID)`, `refresh()` (reloads only while shown). `CoachPanel(repo, plans, coach)`: `undone`, `shutdown()`.
 - `MainWindow(..., riders=None)`: `ui/riders.RiderButton`; `switch_rider` closes the window, app.py reads `next_rider`. Never during a ride.
 - `MainWindow(..., coach=None)`: no terminal without it. Unit colors: theme.PLAN_COLORS, states in ui/widgets/calendar_model.py.
-- `HistoryPage`: `refresh()`; `ui/widgets/profile_plot.ProfilePlot`: set_profile/set_cursor/set_trace
+- `HistoryPage`: `refresh()`, overridable `ask_activity(session|None) -> ManualActivity|None` (add by hand; edit: all fields if manual, sport and title if imported, never own rides); `ui/widgets/profile_plot.ProfilePlot`: set_profile/set_cursor/set_trace
+- `ui/widgets/sport_filter.SportFilter`: drop-down of sports, `changed(frozenset)`; colors theme.SPORT_COLORS (screen) and PRINT_SPORT_COLORS; LoadPlot.set_sport_days and FormPlot.set_loads take values per sport.
 
 ## Conventions
 - pathlib everywhere, UTC in DB, power as FTP fraction in models and watts at the edges.
@@ -55,6 +58,7 @@ Scope: workout editor, ERG rides over FTMS/BLE, HR straps, BLE power meters, his
 - Migrations are append-only (db.MIGRATIONS, db.LIBRARY_MIGRATIONS). `backfill_analysis()` at startup analyses rides of older versions.
 - An exception escaping a Qt slot aborts the app: wrap slot work in `_guard`. Dialogs are overridable methods, for tests.
 - A tick gap > 10 s (sleep) auto-pauses and is not credited; trainer loss auto-pauses, strap and power meter loss do not. Strap HR beats trainer HR; power and cadence of the meter beat the trainer's while fresh (samples.power = the value used).
+- FIT is read with fit_tool.wire only (storage/fit_import.py reads the fields itself): fit_tool's message objects cost ~3 ms per record, 25 s for a 2 h ride, and a decode on the sync thread starves the GUI through the GIL.
 - Startup: pages must not read samples when built; fit_tool is imported on use. Windows throttles a process without a visible window (6x slower), so `platform.set_full_speed` holds from start until the window is shown. Measure launches from Explorer: a terminal does not show it.
 - Lists filled and selected before they are shown: `ensurePolished()` first, else rows are measured without the stylesheet (Linux).
 - Sessions snapshot the workout; inserted as `crashed`, updated at finish; flush ~10 s.
@@ -62,6 +66,7 @@ Scope: workout editor, ERG rides over FTMS/BLE, HR straps, BLE power meters, his
 ## Sync rules
 - Strava is upload only: its API policy forbids storing data read through it. Secrets only in the OS keychain, never in DB, files or logs. One keychain entry per rider (app.strava_account): the default database keeps the original one, every other uses its rider_id.
 - Strava title: `<workout> with pyWatts` (service.activity_name), imported rides keep their name.
+- All sports are imported: the FIT session's sport wins, the service's (RemoteRide.sport) is only used when the file has none. Upload and FIT export: rides with samples only.
 - Imported rides (sessions.source != 'pywatts') are never auto-uploaded. `imports` rows outlive their session: deleted rides stay away.
 - Services (base.ActivitySource, repo.SERVICES): fetched START_MS after the source reports connected, FIRST_DAYS back, later checked - OVERLAP_DAYS. Every fetch() ends with one FetchEnd; rate limits end it, the 5 min timer repeats it. `download` returns bytes, so that the gate is passed before decoding. Results of a cancelled job are acknowledged and dropped.
 - Rides from an API are told from files by `imports` (external_id not `sha256:`). `forget_service` is the one exception to "imports outlive their session": Wahoo demands deletion.
@@ -97,8 +102,10 @@ Scope: workout editor, ERG rides over FTMS/BLE, HR straps, BLE power meters, his
 - First real ride done on Windows: 90 min ERG on a KICKR CORE 2 with a Wahoo TRACKR HR strap, no pauses, auto-finished, uploaded to Strava.
 - Not yet seen on hardware: pause/resume, reconnect, sprint, Radio, any power meter, matching.
 - Ubuntu 24.04 (2026-11-25): all tests, GUI (Wayland) and simulated rides pass in WSL, which has no Bluetooth. BlueZ behaviour is read from bleak's source, never seen. Checklist in README; experimental until then. macOS untested.
-- Progress plots (power curve with hover and W/kg, fitness and form, load (load/hours/distance per day/week/month), trends) and PNG export: done (ui/widgets/power_curve.py). The export is always light: ui/widgets/chart_export.py draws a hidden `clone(theme.PRINT_CHART)` at 1600x1000 with title, legend and summary; a new chart needs clone/title/subtitle/legend_entries. Data is in session_peaks, sessions (np, load, weight_kg, distance_m), body_metrics. Estimated loads of rides without power are never stored.
-- Limits: threshold HR, height, sex stored but unused; FIT export has no pauses.
+- Progress plots (power curve with hover and W/kg, fitness and form, load (load/hours/distance per day/week/month), trends) and PNG export: done (ui/widgets/power_curve.py). The export is always light: ui/widgets/chart_export.py draws a hidden `clone(theme.PRINT_CHART)` at 1600x1000 with title, legend and summary; a new chart needs clone/title/subtitle/legend_entries. Data is in session_peaks, sessions (np, load, weight_kg, distance_m, sport), body_metrics. Estimated loads from speed (rides without power or HR) are never stored.
+- Other sports (2026-11-27): sessions.sport, source 'manual' for entries by hand (no samples, effort 1..10). Power, NP, peaks, the power curve, plan units and Strava are cycling only. Without power (or not cycling) the load comes from heart rate (hr_load: 1 h at threshold HR = 100; threshold from the profile, else 85 % of the reserve), entries by hand from HR, else effort; stored. Fitness/form and load charts have a sport filter (default all); the AI coach sees all sports with a sport field. Tested with simulated data only.
+- Imports need only sport and duration (2026-12-01): an ImportedRide without samples carries duration_s/distance_m/avg_hr (load from avg HR, else none). A Strava export (zip or folder with activities.csv) imports every listed activity: title and sport from the list, the file if it has a track, else the list's numbers. Its columns are read by place (headers are translated), dates are UTC. GPX/TCX with your real German export; English export untested.
+- Limits: height, sex stored but unused; FIT export has no pauses.
 - Open mode (0x11) never tried on a real trainer; power after a sprint returns to ERG without ramp-in.
 - Sync: Strava upload and Wahoo file import work with real data; Zwift files untested. Wahoo and Garmin clients (2026-11-25) are tested against simulated servers only: run `scripts/wahoo_spike.py` (sandbox app approved) and `scripts/garmin_spike.py`, then compare with the parsers.
 - Training plan: tested with the real Claude Code program against a fake API, not yet with a real model. POSIX terminal only tried by script, macOS never.

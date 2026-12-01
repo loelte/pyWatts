@@ -132,6 +132,13 @@ class Runner:
             return None
         return self.blocks[self.block_index].cadence
 
+    @property
+    def target_hr(self) -> int | None:
+        """Heart rate target of the current block in bpm; None like target_rpm."""
+        if self.state not in (RunnerState.RUNNING, RunnerState.PAUSED) or not self.blocks:
+            return None
+        return self.blocks[self.block_index].hr
+
     def start(self) -> None:
         if self.state is not RunnerState.IDLE:
             return

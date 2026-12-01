@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,7 +42,26 @@ PLAN_COLORS = {
     "missed": ZONE_COLORS[5],
     "neutral": "#4a5260",  # rest, note, skipped, unplanned ride
 }
+# core.sport.SPORTS: cycling blue, running red, hiking forest green, skiing light violet
+SPORT_COLORS = {
+    "cycling": ACCENT,
+    "running": "#e5484d",
+    "hiking": "#228b22",
+    "skiing": "#c4b5fd",
+    "other": "#8b929c",
+}
+# On white: the light violet would fade.
+PRINT_SPORT_COLORS = {
+    "cycling": "#2563eb",
+    "running": "#dc2626",
+    "hiking": "#1f7a1f",
+    "skiing": "#8b5cf6",
+    "other": "#6b7280",
+}
 ON_ZONE = "#0b0c0e"  # text on a zone color
+# Target tiles of the ride page: rider inside / outside the band around the target (ON_ZONE text)
+BAND_IN = OK
+BAND_OUT = ZONE_COLORS[5]
 POWER_TRACE = "#ffffff"
 
 
@@ -60,6 +80,8 @@ class ChartColors:
     third: str  # form
     reference: str  # FTP line
     zero: str  # zero line, hover cursor
+    line: str  # moving average over bars in sport colors
+    sports: Mapping[str, str]  # bars per sport
     line_width: float
     symbol_size: int
     font_px: int | None  # None: the application font
@@ -78,6 +100,8 @@ SCREEN_CHART = ChartColors(
     third=OK,
     reference=MUTED,
     zero=BORDER_STRONG,
+    line=TEXT,
+    sports=SPORT_COLORS,
     line_width=2,
     symbol_size=6,
     font_px=None,
@@ -96,6 +120,8 @@ PRINT_CHART = ChartColors(
     third="#059669",
     reference="#6b7280",
     zero="#9ca3af",
+    line="#111827",
+    sports=PRINT_SPORT_COLORS,
     line_width=3,
     symbol_size=9,
     font_px=16,
@@ -273,6 +299,7 @@ QPushButton::menu-indicator {{ image: url("{_ASSETS}/down.svg"); width: 10px; he
 QPushButton[role="menu"] {{ padding-right: 24px; }}
 QMenu {{ background: {RAISED}; border: 1px solid {BORDER_STRONG}; padding: 4px; }}
 QMenu::item {{ padding: 6px 18px; border-radius: 4px; }}
+QMenu::item:checked {{ background: #22304a; color: #ffffff; font-weight: 600; }}
 QMenu::item:selected {{ background: {SELECTED}; }}
 QMenu::item:disabled {{ color: {DISABLED}; }}
 """

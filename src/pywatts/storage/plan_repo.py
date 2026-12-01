@@ -12,6 +12,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from pywatts.core.plan import Plan, PlanUnit, Ride, match
+from pywatts.core.sport import CYCLING, known
 from pywatts.core.workout import Workout, from_json, to_json
 from pywatts.storage import db
 
@@ -130,15 +131,15 @@ class PlanRepo:
     def rides_between(self, first: date, last: date) -> list[Ride]:
         """Finished rides by local day of their start, oldest first."""
         rows = self._conn.execute(
-            "SELECT id, started_at_utc, duration_s, load FROM sessions "
+            "SELECT id, started_at_utc, duration_s, load, sport FROM sessions "
             "WHERE ended_at_utc IS NOT NULL AND started_at_utc >= ? AND started_at_utc < ? "
             "ORDER BY started_at_utc",
             # a day more on both sides: the local day can differ from the UTC day
             ((first - timedelta(days=1)).isoformat(), (last + timedelta(days=3)).isoformat()),
         )
         rides = [
-            Ride(i, datetime.fromisoformat(at).astimezone().date(), seconds, load)
-            for i, at, seconds, load in rows
+            Ride(i, datetime.fromisoformat(at).astimezone().date(), seconds, load, known(sport))
+            for i, at, seconds, load, sport in rows
         ]
         return [r for r in rides if first <= r.day <= last]
 
@@ -230,7 +231,12 @@ class PlanRepo:
             )
 
     def link(self, unit_id: str, session_id: int, how: str = "manual") -> None:
-        """Replaces existing links of both."""
+        """Replaces existing links of both. Only rides fulfil units."""
+        row = self._conn.execute(
+            "SELECT sport FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if row is not None and row[0] != CYCLING:
+            raise PlanError("Only rides can be linked to a unit.")
         with self._conn:
             self._freeze_workout(unit_id)
             self._conn.execute(

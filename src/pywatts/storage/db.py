@@ -158,6 +158,18 @@ MIGRATIONS: list[tuple[str, ...]] = [
         "(SELECT SUM(speed) / 3.6 FROM samples WHERE session_id = sessions.id) "
         "WHERE ended_at_utc IS NOT NULL",
     ),
+    (
+        # core.sport.SPORTS; checked in Python, so that a sport can be added later.
+        "ALTER TABLE sessions ADD COLUMN sport TEXT NOT NULL DEFAULT 'cycling'",
+        "ALTER TABLE sessions ADD COLUMN effort INTEGER",  # 1..10, of activities entered by hand
+    ),
+    (
+        # Its own step: databases had the one above before these lines were added to it.
+        # Other sports were skipped until now: import them from now on.
+        "DELETE FROM imports WHERE result = 'skipped' AND session_id IS NULL",
+        # The next fetch looks back to the start again, for the activities skipped before.
+        "DELETE FROM settings WHERE key IN ('wahoo_checked', 'garmin_checked')",
+    ),
 ]
 _MOVE_STEP = 5  # the entry above
 
@@ -204,7 +216,8 @@ def open_db(path: Path | str, library: Path | str | None = None) -> sqlite3.Conn
     Library: workouts(id,name,json,updated_at,origin,owner), riders(id,name,file,last_used).
     Tables: sessions(id,workout_id,workout_snapshot_json,
     started_at_utc,ended_at_utc,ftp_w,status,avg_power,max_power,avg_hr,duration_s,kj,np,load,
-    weight_kg,source), uploads(session_id,state,upload_id,activity_id,error,updated_at),
+    weight_kg,source,distance_m,sport,effort),
+    uploads(session_id,state,upload_id,activity_id,error,updated_at),
     imports(source,external_id,sha256,session_id,result,imported_at),
     samples(session_id,t,power,cadence,hr,target_w,speed,segment,altitude) and
     session_peaks(session_id,duration_s,watts) cascade on session delete,

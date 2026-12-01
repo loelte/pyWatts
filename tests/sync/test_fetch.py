@@ -44,7 +44,7 @@ class FakeSource:
 
     def add(self, number, days, data=None, **kw):
         at = NOW - timedelta(days=days)
-        ride = RemoteRide(str(number), at, kw.pop("title", ""), kw.pop("cycling", True))
+        ride = RemoteRide(str(number), at, kw.pop("title", ""), kw.pop("sport", "cycling"))
         self.rides[str(number)] = (ride, fit(at) if data is None else data)
         return ride
 
@@ -306,15 +306,15 @@ def test_login_lost(qtbot, repo, source, make):
 def test_one_bad_ride_does_not_stop_the_others(qtbot, repo, source, make):
     source.add(1, 1, data=SyncError("odd"))
     source.add(2, 2, data=b"junk")
-    source.add(3, 3, cycling=False)
+    source.add(3, 3, sport="running")
     source.add(4, 4, data=b"")  # no file yet
     source.add(5, 5)
     service = make(source)
     done(qtbot, service)
     s = service.source("wahoo").summary
-    assert (s.imported, s.skipped, len(s.errors)) == (1, 1, 1)
+    assert (s.imported, s.skipped, len(s.errors)) == (2, 0, 1)
     assert service.source("wahoo").result == "odd" and checked(repo)
-    assert "3" not in source.downloads
+    assert "3" in source.downloads  # other sports are imported too
     source.downloads.clear()
     again(qtbot, service)
     assert source.downloads == ["1", "4"]  # those that may work later
@@ -371,7 +371,7 @@ def test_known_rides(qtbot, repo, source, make):
 def test_ride_starts_in_the_middle(qtbot, repo, rides, source, make, monkeypatch):
     decoded = []
     real = thread.read_archive
-    monkeypatch.setattr(thread, "read_archive", lambda n, d: decoded.append(n) or real(n, d))
+    monkeypatch.setattr(thread, "read_archive", lambda n, d, s: decoded.append(n) or real(n, d, s))
     source.add(1, 1)
     source.add(2, 2)
     source.hold.clear()

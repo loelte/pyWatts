@@ -298,13 +298,11 @@ class _Worker:
     def _download(
         self, job: FetchJob, source: ActivitySource, ride: RemoteRide
     ) -> FileResult | None:
-        if ride.cycling is False:
-            return FileResult(ride.external_id, skipped=True, error="not a cycling activity")
         data = source.download(ride)
         if data is None:
             return None
         self._check(job)  # a ride may have started during the download
-        return read_archive(f"{job.source} {ride.external_id}", data)
+        return read_archive(f"{job.source} {ride.external_id}", data, ride.sport)
 
     # --- files ---
 

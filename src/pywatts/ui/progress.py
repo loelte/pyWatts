@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -29,7 +30,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from pywatts.core.metrics import PEAK_DURATIONS, estimated_load, fitness_form
+from pywatts.core.metrics import PEAK_DURATIONS, estimated_load
+from pywatts.core.sport import CYCLING, SPORTS, count_text
 from pywatts.storage.profile import load_profile
 from pywatts.storage.repo import (
     FTP_W,
@@ -87,21 +89,26 @@ def _table(columns: list[str]) -> QTableWidget:
 
 def _daily(
     rides: list[SessionRow], today: date
-) -> tuple[list[date], list[float], list[float], list[float]]:
-    """Load, hours and km per local day from the first ride to today, rest days as 0."""
-    per_day: dict[date, list[float]] = {}
+) -> tuple[list[date], dict[str, dict[str, list[float]]]]:
+    """Days from the first activity to today, and per sport the load, hours and km of each
+    local day, rest days as 0."""
+    per_day: dict[tuple[str, date], list[float]] = {}
     for s in rides:
-        totals = per_day.setdefault(s.started_at_utc.astimezone().date(), [0.0, 0.0, 0.0])
+        key = (s.sport, s.started_at_utc.astimezone().date())
+        totals = per_day.setdefault(key, [0.0, 0.0, 0.0])
         totals[0] += s.load or 0.0
         totals[1] += (s.duration_s or 0.0) / 3600
         totals[2] += (s.distance_m or 0.0) / 1000
     if not per_day:
-        return [], [], [], []
-    first = min(per_day)
+        return [], {}
+    first = min(day for _sport, day in per_day)
     days = [first + timedelta(days=i) for i in range((max(today, first) - first).days + 1)]
-    columns = zip(*(per_day.get(d, [0.0, 0.0, 0.0]) for d in days), strict=True)
-    loads, hours, km = (list(c) for c in columns)
-    return days, loads, hours, km
+    by_sport: dict[str, dict[str, list[float]]] = {}
+    for sport in dict.fromkeys(sport for sport, _day in per_day):
+        rows = [per_day.get((sport, d), [0.0, 0.0, 0.0]) for d in days]
+        loads, hours, km = (list(c) for c in zip(*rows, strict=True))
+        by_sport[sport] = {"load": loads, "hours": hours, "distance": km}
+    return days, by_sport
 
 
 class ProgressPage(QWidget):
@@ -272,12 +279,12 @@ class ProgressPage(QWidget):
         self.curve.set_curves(best, recent, profile.ftp_w, profile.weight_kg)
         rides = [self._with_load(s) for s in self._repo.list_sessions() if s.ended_at_utc]
         self.volume.setText("\n".join(self._volume(rides, now, days) for days in (7, 42)))
-        days, loads, hours, km = _daily(rides, now.astimezone().date())
-        self.form.set_series(days, fitness_form(loads))
+        days, by_sport = _daily(rides, now.astimezone().date())
+        self.form.set_loads(days, {sport: v["load"] for sport, v in by_sport.items()})
         if self._imperial:
-            self.load.set_days(days, loads, hours, [d / KM_PER_MILE for d in km], "mi")
-        else:
-            self.load.set_days(days, loads, hours, km, "km")
+            for values in by_sport.values():
+                values["distance"] = [d / KM_PER_MILE for d in values["distance"]]
+        self.load.set_sport_days(days, by_sport, "mi" if self._imperial else "km")
         self._entries = self._repo.list_metrics()
         self._load_trend()
         self.log.setRowCount(len(self._entries))
@@ -289,9 +296,11 @@ class ProgressPage(QWidget):
         self._update_buttons()
 
     def _with_load(self, ride: SessionRow) -> SessionRow:
-        """Rides without power get a guessed load from speed, altitude and length.
-        The guess is only used here, never stored."""
+        """Rides without power or heart rate get a guessed load from speed, altitude and
+        length. The guess is only used here, never stored; it knows bikes only."""
         if ride.load is not None or ride.avg_power is not None or ride.avg_hr is not None:
+            return ride
+        if not ride.cycling or ride.manual:
             return ride
         if ride.id not in self._guessed:
             samples = self._repo.speed_altitude(ride.id)
@@ -356,12 +365,19 @@ class ProgressPage(QWidget):
 
     @staticmethod
     def _volume(all_rides: list[SessionRow], now: datetime, days: int) -> str:
-        rides = [s for s in all_rides if s.started_at_utc >= now - timedelta(days=days)]
-        minutes = int(sum(s.duration_s or 0 for s in rides) // 60)
+        """kJ of rides only: other sports have no comparable work."""
+        recent = [s for s in all_rides if s.started_at_utc >= now - timedelta(days=days)]
+        minutes = int(sum(s.duration_s or 0 for s in recent) // 60)
+        counts = Counter(s.sport for s in recent)
+        what = ", ".join(
+            count_text(sport, counts[sport])
+            for sport in SPORTS
+            if counts[sport] or sport == CYCLING
+        )
+        kj = sum(s.kj or 0 for s in recent if s.cycling)
         return (
-            f"Last {days} days:  {len(rides)} rides  ·  {minutes // 60}:{minutes % 60:02d} h  ·  "
-            f"{sum(s.kj or 0 for s in rides):.0f} kJ  ·  "
-            f"training load {sum(s.load or 0 for s in rides):.0f}"
+            f"Last {days} days:  {what}  ·  {minutes // 60}:{minutes % 60:02d} h  ·  "
+            f"{kj:.0f} kJ  ·  training load {sum(s.load or 0 for s in recent):.0f}"
         )
 
     def _format(self, e: Metric) -> str:

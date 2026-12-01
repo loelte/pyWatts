@@ -883,3 +883,21 @@ def test_without_coach(page):
 
 def test_first_view_is_the_selected_one(page):
     assert page.view == "month" and page.calendar.isVisible()
+
+
+def test_other_sports_in_the_calendar():
+    units = [unit("a", target_s=3600, target_load=50.0)]
+    rides = {
+        1: Ride(1, TODAY, 3600.0, 60.0, "running"),
+        2: Ride(2, TODAY, 1800.0, 30.0),
+    }
+    data = cm.build(TODAY, TODAY, TODAY, units, {}, rides, cm.Loads(), lambda _r: "", False)
+    states = sorted(e.state for e in data.entries(TODAY))
+    assert states == ["indoor", "ride", "running"]
+    run = next(e for e in data.entries(TODAY) if e.state == "running")
+    assert run.title == "Running" and run.look.outline == theme.SPORT_COLORS["running"]
+    assert run.look.symbol == "+" and "Done 1:00 h, load 60" in run.describe()
+    sums = data.totals(TODAY, TODAY)
+    assert (sums.done, sums.done_load, sums.others, sums.other_load) == (1, 30, 1, 60)
+    assert "Other sports 1:00 h, load 60" in sums.text()
+    assert "Other sports" not in cm.Totals().text()

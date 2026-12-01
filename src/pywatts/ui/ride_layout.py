@@ -11,6 +11,7 @@ TILES: dict[str, str] = {
     "time_left": "Time left",
     "block_left": "Block left",
     "target_rpm": "Target cadence",
+    "target_hr": "Target heart rate",
     "speed": "Speed",
     "ride_time": "Ride time",
     "distance": "Distance",

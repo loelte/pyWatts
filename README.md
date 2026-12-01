@@ -6,8 +6,8 @@ pyWatts is a desktop app for structured indoor cycling. It covers the whole way 
 - **Ride in ERG mode** on any FTMS smart trainer over Bluetooth LE. Pause, skip or extend blocks and adjust the power while riding; sprints switch ERG off. Data fields and keyboard shortcuts are up to you.
 - **Connect sensors**: heart rate strap and power meter (power meters are not yet tried on real hardware). On request the trainer is matched to the power meter.
 - **Keep every ride**: charts of power, heart rate, cadence and speed, best power per ride, `.fit` export. Rides are saved while you ride, so a crash costs at most about the last 10 seconds.
-- **Bring older rides**: import `.fit` files, folders and `.zip` archives, such as a Strava export. New rides **from Wahoo and Garmin** (Garmin is experimental) come by themselves. **Upload to Strava**, by hand or automatically.
-- **Follow your progress**: power curve, best power from 3 s to 60 min, fitness and form, load, hours and distance per day, week or month, and trends of FTP, weight and heart rate. Charts can be saved as images.
+- **Bring older rides**: import `.fit` files, folders and `.zip` archives, such as a Strava export. New rides **from Wahoo and Garmin** (Garmin is experimental) come by themselves. **Upload to Strava**, by hand or automatically. Runs, hikes, ski tours and other activities come along, and you can add activities by hand in History.
+- **Follow your progress**: power curve, best power from 3 s to 60 min, fitness and form, load, hours and distance per day, week or month, and trends of FTP, weight and heart rate. Fitness, form and load can show all sports, some or one. Charts can be saved as images.
 - **Plan your training** in a year, month or week calendar with indoor and outdoor units, which are matched with the rides you did.
 - **Ask an AI coach** (optional, with Claude Code) that reads your rides, builds plans and workouts, and whose changes can be undone. It cannot control the trainer.
 - **Share one computer**: each rider has their own data and logins, the workout library is shared.
@@ -88,6 +88,7 @@ Workouts are in their own file next to the database (`pywatts-library.db`), othe
 
 - Five zones color workouts and the heart rate field: Z1 grey, Z2 blue, Z3 green, Z4 orange, Z5 red. Power limits are 55/75/90/105 % of FTP, heart rate limits 60/70/80/90 % of max (or of the reserve); both can be set by hand in Profile.
 - Progress shows best power from 3 s to 60 min and logs weight, resting and max heart rate and FTP over time. Efforts never span a pause.
+- Activities without power (runs, hikes, ski tours, rides without a power meter) get their training load from heart rate: an hour at your threshold heart rate (Profile; else 85 % of your heart rate reserve) counts 100. Activities added by hand use the heart rate or, without it, the effort you enter. The power curve stays cycling only.
 - Sprint segments switch ERG off (simulated flat road): shift up and go all out. The trainer returns to ERG with the next block.
 - Before a sprint and every block that reaches Z3, the ride page counts down the last 10 s of the block before it.
 - Strap: put it on (moisten the contacts), then Ride > HR strap > Scan. Ridden with a Wahoo TRACKR; any strap with the standard Bluetooth heart rate service should work. It replaces the trainer's heart rate while it delivers data. Do not pair it in the system settings.
@@ -103,14 +104,14 @@ Workouts are in their own file next to the database (`pywatts-library.db`), othe
 
 - Strava needs a subscription and your own API app: create one at strava.com/settings/api with callback domain `localhost`, then enter its client ID and secret on the Sync page. They and the login are kept in the system keychain (Windows Credential Manager), not in the database. Each database (`--db`) has its own login.
 - History > Upload to Strava sends one ride. Automatic upload of completed rides is off until you enable it on the Sync page. Strava's default visibility applies. Rides are titled `<workout> with pyWatts`; imported rides keep their name.
-- Sync > Import rides reads `.fit`, `.fit.gz`, folders and `.zip` archives (cycling only) and skips rides it already knows. Uploads and imports wait while you ride.
+- Sync > Import rides reads `.fit`, `.fit.gz`, folders and `.zip` archives (all sports) and skips activities it already knows. Uploads and imports wait while you ride.
 - Wahoo and Garmin, see below, deliver new rides by themselves.
 - Zwift files: `%LOCALAPPDATA%\Zwift\Activities` or `Documents\Zwift\Activities`, or download them from zwift.com.
 - The best way to import the full history at once is requesting an export of your strava archive on: https://www.strava.com/athlete/download_my_account
 
 ## Rides from Wahoo and Garmin
 
-Once connected on the Sync page, pyWatts looks for new cycling activities a few seconds after every start and imports them (the last 90 days after connecting; **Fetch everything** gets all). Rides already in the history are recognised, deleted ones stay away, and nothing is fetched while you ride. Fetched rides are not uploaded to Strava automatically. See [PRIVACY.md](PRIVACY.md).
+Once connected on the Sync page, pyWatts looks for new activities a few seconds after every start and imports them (the last 90 days after connecting; **Fetch everything** gets all). Rides already in the history are recognised, deleted ones stay away, and nothing is fetched while you ride. Fetched rides are not uploaded to Strava automatically. See [PRIVACY.md](PRIVACY.md).
 
 - **Wahoo** needs an API app of your own that Wahoo approved: create it at [developers.wahooligan.com](https://developers.wahooligan.com) with `Confidential: No`, the redirect `https://localhost:8723/callback` and the scopes `user_read` and `workouts_read` switched on (if one is missing, Wahoo shows "invalid scope" at login), then enter its client ID. After the login the browser shows a page that cannot be loaded: copy its full address into pyWatts. Sandbox apps may send 25 requests in 5 minutes and 250 per day, so many rides arrive in portions. Wahoo does not pass on rides recorded by other apps. Check the account first: `python scripts/wahoo_spike.py`.
 - **Garmin** (experimental, never tried with a real account) needs a personal API key: [create it in Garmin Connect](https://connect.garmin.com/app/settings/personalApiToken), valid for at most a year. Garmin allows it only for tools you run for yourself; never give it to anybody. If you have a Garmin account, please report the output of `python scripts/garmin_spike.py`, which shows no keys and no ride contents.

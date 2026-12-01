@@ -145,3 +145,19 @@ def test_cadence_roundtrip():
         ],
     )
     assert zwo.loads(zwo.dumps(w)).segments == w.segments
+
+
+def test_hr_target_is_dropped():
+    from pywatts.core.workout import Ramp, Repeat, Steady, Workout
+
+    w = Workout(
+        "h",
+        [
+            Steady(60, 0.5, 90, 140),
+            Ramp(60, 0.5, 0.8, hr=150),
+            Repeat(2, [Steady(30, 1.0, hr=160)]),
+        ],
+    )
+    back = zwo.loads(zwo.dumps(w)).segments
+    # a repeat of one segment is written expanded
+    assert back == [Steady(60, 0.5, 90), Ramp(60, 0.5, 0.8), Steady(30, 1.0), Steady(30, 1.0)]

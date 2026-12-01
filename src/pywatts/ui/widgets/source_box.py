@@ -195,7 +195,7 @@ class SourceBox(QGroupBox):
         s = source.summary
         if s is None:
             return ""
-        text = f"{s.imported} new, {s.duplicates} already known, {s.skipped} other sports"
+        text = f"{s.imported} new, {s.duplicates} already known, {s.skipped} skipped"
         if s.errors:
             text += f", {len(s.errors)} unreadable ({s.errors[-1]})"
         if source.job is not None:

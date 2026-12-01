@@ -158,10 +158,10 @@ def test_page(make, store, server):
     ]
     since = datetime(2026, 11, 1, 5, tzinfo=UTC)
     page = make(store).page(1, since)
-    assert [(r.external_id, r.cycling) for r in page.rides] == [
-        ("1", True),
-        ("2", False),
-        ("3", None),
+    assert [(r.external_id, r.sport) for r in page.rides] == [
+        ("1", "cycling"),
+        ("2", "running"),
+        ("3", "other"),
         ("4", None),
     ]
     assert page.rides[0].started_at_utc == datetime(2026, 11, 20, 8, 0, 12, tzinfo=UTC)

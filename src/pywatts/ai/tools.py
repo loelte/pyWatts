@@ -21,7 +21,10 @@ from uuid import UUID, uuid4
 from pywatts.core import plan as core
 from pywatts.core.metrics import estimated_ftp, fitness_form
 from pywatts.core.plan import Plan, PlanUnit, Ride, Status, week_start
+from pywatts.core.sport import SPORTS
 from pywatts.core.workout import (
+    MAX_HR,
+    MIN_HR,
     Ramp,
     Repeat,
     Steady,
@@ -137,6 +140,9 @@ _PART = {
     "start": _power("ramp only: first power"),
     "end": _power("ramp only: last power"),
     "cadence": _nullable(_integer(1, 300, "target rpm of steady or ramp, optional")),
+    "hr": _nullable(
+        _integer(MIN_HR, MAX_HR, "target heart rate in bpm of steady or ramp, optional")
+    ),
 }
 _SEGMENT = _PART | {
     "type": {"type": "string", "enum": ["steady", "ramp", "sprint", "repeat"]},
@@ -147,8 +153,8 @@ _SEGMENT = _PART | {
 }
 # type -> (needed, optional)
 _FIELDS: dict[str, tuple[set[str], set[str]]] = {
-    "steady": ({"type", "duration_s", "power"}, {"cadence"}),
-    "ramp": ({"type", "duration_s", "start", "end"}, {"cadence"}),
+    "steady": ({"type", "duration_s", "power"}, {"cadence", "hr"}),
+    "ramp": ({"type", "duration_s", "start", "end"}, {"cadence", "hr"}),
     "sprint": ({"type", "duration_s"}, set()),
     "repeat": ({"type", "count", "children"}, set()),
 }
@@ -227,8 +233,10 @@ _TOOLS: dict[str, dict[str, Any]] = {
         "entries of the metric log, units, and today's local date. Read-only.",
     ),
     "list_rides": _tool(
-        "Finished rides, newest first: local day, title, seconds, power (W), load, heart rate. "
-        f"load: 100 = one hour at FTP. {_UNTRUSTED}",
+        "Finished rides and other activities, newest first: local day, title, sport "
+        f"({', '.join(SPORTS)}), seconds, power (W), load, heart rate. load: 100 = one hour at "
+        "FTP; without power it comes from heart rate or the effort the rider entered. "
+        f"{_UNTRUSTED}",
         _RANGE | _paging(30, 100),
     ),
     "get_ride": _tool(
@@ -628,17 +636,30 @@ def _zone_rows(zones: Zones | None) -> list[list[int | None]] | None:
 
 
 def _totals(rides: list[Ride]) -> dict[str, Any]:
-    return {
+    """Of all sports; split by sport if there are others than cycling."""
+    totals: dict[str, Any] = {
         "rides": len(rides),
         "seconds": _number(sum(r.duration_s or 0 for r in rides)),
         "load": _number(sum(r.load or 0 for r in rides)),
     }
+    if any(not r.cycling for r in rides):
+        totals["by_sport"] = {
+            sport: {
+                "count": len(mine),
+                "seconds": _number(sum(r.duration_s or 0 for r in mine)),
+                "load": _number(sum(r.load or 0 for r in mine)),
+            }
+            for sport in SPORTS
+            if (mine := [r for r in rides if r.sport == sport])
+        }
+    return totals
 
 
 def _done(ride: Ride) -> dict[str, Any]:
     return _compact(
         {
             "ride_id": ride.session_id,
+            "sport": None if ride.cycling else ride.sport,
             "seconds": _number(ride.duration_s),
             "load": _number(ride.load),
         }
@@ -653,6 +674,7 @@ def _ride_row(s: SessionRow, units: dict[int, str]) -> dict[str, Any]:
             **_dated(started.date()),
             "start": started.strftime("%H:%M"),
             "title": _text(s.workout.name),
+            "sport": s.sport,
             "status": s.status,
             "source": _text(s.source, 20),
             "seconds": _number(s.duration_s),
@@ -1312,7 +1334,7 @@ class Tools:
         s = self._repo.get_session(session_id)
         if s is None:
             return None
-        return _clean(Ride(s.id, _local(s).date(), s.duration_s, s.load))
+        return _clean(Ride(s.id, _local(s).date(), s.duration_s, s.load, s.sport))
 
     def _zone_seconds(self, s: SessionRow, samples: list[Sample]) -> dict[str, list[int]]:
         """Z1..Z5. Zones of today, except that the FTP of the ride counts."""

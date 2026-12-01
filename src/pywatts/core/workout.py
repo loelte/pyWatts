@@ -39,6 +39,16 @@ def _check_cadence(value: Any) -> None:
         raise ValueError("cadence must be None or an integer of 1..300 rpm")
 
 
+MIN_HR, MAX_HR = 30, 250
+
+
+def _check_hr(value: Any) -> None:
+    if value is not None and (
+        not isinstance(value, int) or isinstance(value, bool) or not MIN_HR <= value <= MAX_HR
+    ):
+        raise ValueError(f"hr must be None or an integer of {MIN_HR}..{MAX_HR} bpm")
+
+
 @dataclass(frozen=True)
 class Steady:
     """Validates in __post_init__: duration_s > 0, power >= 0 (ValueError)."""
@@ -46,11 +56,13 @@ class Steady:
     duration_s: int
     power: float
     cadence: int | None = None  # target rpm, optional
+    hr: int | None = None  # target heart rate in bpm, optional
 
     def __post_init__(self) -> None:
         _check_duration(self.duration_s)
         _check_power("power", self.power)
         _check_cadence(self.cadence)
+        _check_hr(self.hr)
 
 
 @dataclass(frozen=True)
@@ -61,12 +73,14 @@ class Ramp:
     start: float
     end: float
     cadence: int | None = None
+    hr: int | None = None
 
     def __post_init__(self) -> None:
         _check_duration(self.duration_s)
         _check_power("start", self.start)
         _check_power("end", self.end)
         _check_cadence(self.cadence)
+        _check_hr(self.hr)
 
 
 @dataclass(frozen=True)
@@ -117,6 +131,7 @@ class Block:
     p_end: float
     cadence: int | None = None
     open: bool = False
+    hr: int | None = None
 
 
 def flatten(workout: Workout) -> list[Block]:
@@ -127,14 +142,14 @@ def flatten(workout: Workout) -> list[Block]:
         repeat = isinstance(segment, Repeat)
         for _ in range(segment.count if repeat else 1):
             for part in segment.children if repeat else (segment,):
-                cadence = None
+                cadence = hr = None
                 if isinstance(part, Sprint):
                     p_start = p_end = 0.0
                 elif isinstance(part, Steady):
-                    cadence = part.cadence
+                    cadence, hr = part.cadence, part.hr
                     p_start = p_end = part.power
                 else:
-                    cadence = part.cadence
+                    cadence, hr = part.cadence, part.hr
                     p_start, p_end = part.start, part.end
                 blocks.append(
                     Block(
@@ -144,6 +159,7 @@ def flatten(workout: Workout) -> list[Block]:
                         p_end,
                         cadence,
                         isinstance(part, Sprint),
+                        hr,
                     )
                 )
                 t += part.duration_s
@@ -170,7 +186,11 @@ def power_at(blocks: list[Block], t: float) -> float:
 
 
 def _segment_to_dict(segment: Segment) -> dict[str, Any]:
-    extra = {} if getattr(segment, "cadence", None) is None else {"cadence": segment.cadence}
+    extra = {
+        key: getattr(segment, key)
+        for key in ("cadence", "hr")
+        if getattr(segment, key, None) is not None
+    }
     if isinstance(segment, Steady):
         return {
             "type": "steady",
@@ -205,9 +225,11 @@ def _segment_from_dict(data: Any, allow_repeat: bool) -> Any:
         raise ValueError("segment must be a JSON object")
     kind = data["type"]
     if kind == "steady":
-        return Steady(data["duration_s"], data["power"], data.get("cadence"))
+        return Steady(data["duration_s"], data["power"], data.get("cadence"), data.get("hr"))
     if kind == "ramp":
-        return Ramp(data["duration_s"], data["start"], data["end"], data.get("cadence"))
+        return Ramp(
+            data["duration_s"], data["start"], data["end"], data.get("cadence"), data.get("hr")
+        )
     if kind == "sprint":
         return Sprint(data["duration_s"])
     if kind == "repeat" and allow_repeat:

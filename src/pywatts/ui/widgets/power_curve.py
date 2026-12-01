@@ -6,7 +6,7 @@ copy of itself in other colors: the export draws that copy, never the dark scree
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Literal
@@ -16,11 +16,14 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QActionGroup, QFont, QFontMetrics
 from PyQt6.QtWidgets import QButtonGroup, QHBoxLayout, QMenu, QPushButton, QVBoxLayout, QWidget
 
-from pywatts.core.metrics import estimated_ftp, gaussian_smooth
+from pywatts.core.metrics import estimated_ftp, fitness_form, gaussian_smooth
+from pywatts.core.sport import CYCLING, LABELS, SPORTS
 from pywatts.storage.repo import Peak
 from pywatts.ui import theme
 from pywatts.ui.theme import ChartColors
 from pywatts.ui.widgets.common import text_label
+from pywatts.ui.widgets.sport_filter import ALL as ALL_SPORTS
+from pywatts.ui.widgets.sport_filter import SportFilter, sports_text
 
 NO_VALUE = "--"
 TICK_SECONDS = (5, 30, 60, 300, 600, 1200, 3600)
@@ -101,6 +104,10 @@ class Chart(QWidget):
     def clone(self, colors: ChartColors) -> Chart:
         """A hidden copy with the same data, options and time span in other colors."""
         raise NotImplementedError
+
+    def plots(self) -> list[tuple[pg.PlotWidget, float]]:
+        """The plots of the export, top to bottom, with their share of the height."""
+        return [(self.plot, 1.0)]
 
     def title(self) -> str:
         raise NotImplementedError
@@ -379,13 +386,59 @@ class RangePlot(Chart):
         raise NotImplementedError
 
 
+def selected_sum(
+    by_sport: Mapping[str, list[float]], sports: frozenset[str], n: int
+) -> list[float]:
+    """Per day, the sum over the chosen sports; n days."""
+    total = [0.0] * n
+    for sport, values in by_sport.items():
+        if sport in sports:
+            total = [a + b for a, b in zip(total, values, strict=True)]
+    return total
+
+
+def sports_in(by_sport: Mapping[str, list[float]], sports: frozenset[str]) -> list[str]:
+    """The chosen sports that have any value, in the order of core.sport.SPORTS."""
+    return [s for s in SPORTS if s in sports and any(by_sport.get(s, ()))]
+
+
+def _stacked_bars(plot: pg.PlotWidget, colors: ChartColors) -> dict[str, pg.BarGraphItem]:
+    bars = {}
+    for sport in SPORTS:
+        bars[sport] = pg.BarGraphItem(
+            x0=[], x1=[], y0=[], height=[], brush=colors.sports[sport], pen=None
+        )
+        plot.addItem(bars[sport])
+    return bars
+
+
+def _set_stacked(
+    bars: dict[str, pg.BarGraphItem],
+    x0: list[float],
+    x1: list[float],
+    heights: Mapping[str, list[float]],
+    sports: frozenset[str],
+) -> None:
+    """Bars of the chosen sports on top of each other, in the order of SPORTS."""
+    base = [0.0] * len(x0)
+    for sport in SPORTS:
+        values = heights.get(sport)
+        if sport not in sports or values is None:
+            bars[sport].setOpts(x0=[], x1=[], y0=[], height=[])
+            continue
+        bars[sport].setOpts(x0=x0, x1=x1, y0=list(base), height=values)
+        base = [a + b for a, b in zip(base, values, strict=True)]
+
+
 class FormPlot(RangePlot):
-    """Fitness (long average of the training load), fatigue (short) and form (difference)."""
+    """Fitness (long average of the training load), fatigue (short) and form (difference),
+    from the chosen sports."""
 
     def __init__(
         self, parent: QWidget | None = None, *, colors: ChartColors = theme.SCREEN_CHART
     ) -> None:
         super().__init__(DEFAULT_RANGE_DAYS, parent, colors=colors)
+        self.sports: frozenset[str] = ALL_SPORTS
         self.plot.setLabel("left", "load / day")
         self.plot.addItem(
             pg.InfiniteLine(angle=0, pen=pg.mkPen(colors.zero, width=1)), ignoreBounds=True
@@ -398,25 +451,34 @@ class FormPlot(RangePlot):
         self.legend = text_label(
             "muted", "Blue: fitness (42 days)    Amber: fatigue (7 days)    Green: form"
         )
+        self.sport_filter = SportFilter()
+        self.sport_filter.changed.connect(self.set_sports)
         self._days: list[date] = []
-        self._values: list[tuple[float, float, float]] = []
+        self._loads: dict[str, list[float]] = {}  # per sport and day
+        self._values: list[tuple[float, float, float]] = []  # of the chosen sports
+        bar = QHBoxLayout()
+        bar.addWidget(self.legend, 1)
+        bar.addWidget(self.sport_filter)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.legend)
+        layout.setSpacing(2)
+        layout.addLayout(bar)
         layout.addWidget(self.plot, 1)
         layout.addWidget(self.summary)
 
     def clone(self, colors: ChartColors) -> FormPlot:
         copy = FormPlot(colors=colors)
         copy.range_days = self.range_days
-        copy.set_series(self._days, self._values)
+        copy.sports = self.sports
+        copy.set_loads(self._days, self._loads)
         return copy
 
     def title(self) -> str:
         return "Fitness and form"
 
     def subtitle(self) -> str:
-        return f"From the training load per day, {span_text(self.range_days)}"
+        what = "" if self.sports == ALL_SPORTS else f" of {sports_text(self.sports).lower()}"
+        return f"From the training load per day{what}, {span_text(self.range_days)}"
 
     def legend_entries(self) -> list[LegendEntry]:
         return [
@@ -425,17 +487,24 @@ class FormPlot(RangePlot):
             LegendEntry(self.colors.third, "Form (fitness - fatigue)", "line"),
         ]
 
-    def set_series(self, days: list[date], values: list[tuple[float, float, float]]) -> None:
-        """values: (fitness, fatigue, form) per day, same length as days: the whole history."""
-        self._days, self._values = days, values
+    def set_loads(self, days: list[date], loads: Mapping[str, list[float]]) -> None:
+        """Load per sport and day, each the length of days: the whole history."""
+        self._days, self._loads = days, dict(loads)
+        self._redraw()
+
+    def set_sports(self, sports: frozenset[str]) -> None:
+        self.sports = frozenset(sports) or ALL_SPORTS
         self._redraw()
 
     def _redraw(self) -> None:
-        days, values = self._days, self._values
+        self.sport_filter.set_selected(self.sports)
+        days = self._days
+        self._values = fitness_form(selected_sum(self._loads, self.sports, len(days)))
+        values = self._values
         if not days:
             for line in self._lines.values():
                 line.setData([], [])
-            self._set_summary("No rides yet.", hint=False)
+            self._set_summary("No activities yet.", hint=False)
             return
         xs = [datetime.combine(d, time(12)).timestamp() for d in days]
         columns = [gaussian_smooth([v[i] for v in values], SMOOTH_DAYS) for i in range(3)]
@@ -447,10 +516,13 @@ class FormPlot(RangePlot):
         low = min(column[i] for column in columns[2:] for i in range(first, len(days)))
         high = max(column[i] for column in columns[:2] for i in range(first, len(days)))
         self.plot.setYRange(min(low, 0) * 1.1, max(high, 1) * 1.1, padding=0)
-        self._set_summary(
+        text = (
             f"Today: fitness {fitness:.0f}  ·  fatigue {fatigue:.0f}  ·  form {form:+.0f} "
             f"({form_state(form)})"
         )
+        if self.sports != ALL_SPORTS:
+            text += f"  ·  {sports_text(self.sports)} only"
+        self._set_summary(text)
 
 
 def form_state(form: float) -> str:
@@ -514,7 +586,8 @@ def by_period(days: list[date], values: list[float], period: str) -> tuple[list[
 
 
 class LoadPlot(RangePlot):
-    """Training load, hours or distance per day, week (Monday to Sunday) or month as bars."""
+    """Training load, hours or distance per day, week (Monday to Sunday) or month as bars,
+    stacked by sport, of the chosen sports."""
 
     def __init__(
         self, parent: QWidget | None = None, *, colors: ChartColors = theme.SCREEN_CHART
@@ -522,12 +595,13 @@ class LoadPlot(RangePlot):
         super().__init__(DEFAULT_RANGE_DAYS, parent, colors=colors)
         self.period = "week"
         self.measure = "load"
+        self.sports: frozenset[str] = ALL_SPORTS
         self._days: list[date] = []
-        self._series: dict[str, list[float]] = {key: [] for key in MEASURES}
+        # measure -> sport -> total per day
+        self._series: dict[str, dict[str, list[float]]] = {key: {} for key in MEASURES}
         self._distance_unit = "km"
-        self._bars = pg.BarGraphItem(x0=[], x1=[], height=[], brush=colors.first, pen=None)
-        self.plot.addItem(self._bars)
-        self._moving = self.plot.plot(**_line(colors, colors.third, dots=False))
+        self._bars = _stacked_bars(self.plot, colors)
+        self._moving = self.plot.plot(**_line(colors, colors.line, dots=False))
         self._average = _level(colors, colors.second, "average", 0.1)
         self._average.hide()
         self.plot.addItem(self._average, ignoreBounds=True)
@@ -535,12 +609,16 @@ class LoadPlot(RangePlot):
             self, {k: p.button for k, p in PERIODS.items()}, self.period, self.set_period
         )
         self.measure_buttons = _choice_buttons(self, MEASURES, self.measure, self.set_measure)
+        self.sport_filter = SportFilter()
+        self.sport_filter.changed.connect(self.set_sports)
         self.legend = text_label("muted")
         bar = QHBoxLayout()
         for button in self.period_buttons.values():
             bar.addWidget(button)
         bar.addSpacing(12)
         bar.addWidget(self.legend, 1)
+        bar.addWidget(self.sport_filter)
+        bar.addSpacing(12)
         for button in self.measure_buttons.values():
             bar.addWidget(button)
         bar.addSpacing(12)
@@ -554,16 +632,15 @@ class LoadPlot(RangePlot):
         layout.addWidget(self.summary)
 
     def daily(self) -> tuple[str, str, list[float]]:
-        """Name, unit and the total per day of the shown measure, the whole history."""
-        return MEASURES[self.measure], self._unit(), self._series[self.measure]
+        """Name, unit and the total per day of the shown measure and sports, the whole
+        history."""
+        return MEASURES[self.measure], self._unit(), self._total(self.measure)
 
     def clone(self, colors: ChartColors) -> LoadPlot:
         copy = LoadPlot(colors=colors)
         copy.range_days, copy.period, copy.measure = self.range_days, self.period, self.measure
-        series = self._series
-        copy.set_days(
-            self._days, series["load"], series["hours"], series["distance"], self._distance_unit
-        )
+        copy.sports = self.sports
+        copy.set_sport_days(self._days, self._by_sport(), self._distance_unit)
         return copy
 
     def title(self) -> str:
@@ -572,19 +649,33 @@ class LoadPlot(RangePlot):
     def subtitle(self) -> str:
         what = {
             "load": "Training load",
-            "hours": "Riding time in hours",
+            "hours": "Time in hours",
             "distance": f"Distance in {self._distance_unit}",
         }[self.measure]
         weeks = ", Monday to Sunday" if self.period == "week" else ""
-        return f"{what} per {self.period}{weeks}, {span_text(self.range_days)}"
+        sports = "" if self.sports == ALL_SPORTS else f", {sports_text(self.sports).lower()}"
+        return f"{what} per {self.period}{weeks}{sports}, {span_text(self.range_days)}"
 
     def legend_entries(self) -> list[LegendEntry]:
-        entries = [LegendEntry(self.colors.first, self.title(), "bar")]
+        sports = self.shown_sports()
+        if len(sports) > 1:
+            entries = [LegendEntry(self.colors.sports[s], LABELS[s], "bar") for s in sports]
+        else:
+            color = self.colors.sports[sports[0] if sports else CYCLING]
+            entries = [LegendEntry(color, self.title(), "bar")]
         if self.moving_average():
-            entries.append(LegendEntry(self.colors.third, self._moving_name(), "line"))
+            entries.append(LegendEntry(self.colors.line, self._moving_name(), "line"))
         if self._average.isVisible():
             entries.append(LegendEntry(self.colors.second, self._average_name(), "dash"))
         return entries
+
+    def shown_sports(self) -> list[str]:
+        """The chosen sports with any activity."""
+        return [
+            s
+            for s in SPORTS
+            if s in self.sports and any(any(self._series[m].get(s, ())) for m in MEASURES)
+        ]
 
     def _moving_name(self) -> str:
         """'4-week moving average'"""
@@ -604,12 +695,31 @@ class LoadPlot(RangePlot):
         distances: list[float],
         distance_unit: str = "km",
     ) -> None:
-        """Totals per day, oldest first, the whole history up to today, rest days as 0.
-        distances are in distance_unit."""
+        """Rides only: totals per day, oldest first, the whole history up to today, rest
+        days as 0. distances are in distance_unit."""
+        self.set_sport_days(
+            days, {CYCLING: {"load": loads, "hours": hours, "distance": distances}}, distance_unit
+        )
+
+    def set_sport_days(
+        self,
+        days: list[date],
+        by_sport: Mapping[str, Mapping[str, list[float]]],
+        distance_unit: str = "km",
+    ) -> None:
+        """sport -> measure ("load", "hours", "distance") -> total per day, each the length
+        of days."""
         self._days = days
-        self._series = {"load": loads, "hours": hours, "distance": distances}
+        self._series = {
+            key: {sport: list(values[key]) for sport, values in by_sport.items()}
+            for key in MEASURES
+        }
         self._distance_unit = distance_unit
         self._redraw()
+
+    def _by_sport(self) -> dict[str, dict[str, list[float]]]:
+        sports = set().union(*(series.keys() for series in self._series.values()))
+        return {s: {key: self._series[key][s] for key in MEASURES} for s in sports}
 
     def set_period(self, period: str) -> None:
         self.period = period
@@ -623,12 +733,29 @@ class LoadPlot(RangePlot):
             button.setChecked(key == measure)
         self._redraw()
 
+    def set_sports(self, sports: frozenset[str]) -> None:
+        self.sports = frozenset(sports) or ALL_SPORTS
+        self._redraw()
+
+    def _total(self, measure: str) -> list[float]:
+        return selected_sum(self._series[measure], self.sports, len(self._days))
+
     def bars(self, measure: str | None = None) -> tuple[list[date], list[float]]:
-        """First day of each period and its total, oldest first; the last is the current one."""
-        return by_period(self._days, self._series[measure or self.measure], self.period)
+        """First day of each period and its total over the chosen sports, oldest first; the
+        last is the current one."""
+        return by_period(self._days, self._total(measure or self.measure), self.period)
+
+    def sport_bars(self, measure: str | None = None) -> dict[str, list[float]]:
+        """Per chosen sport, its part of each bar."""
+        series = self._series[measure or self.measure]
+        return {
+            sport: by_period(self._days, values, self.period)[1]
+            for sport, values in series.items()
+            if sport in self.sports
+        }
 
     def moving_average(self) -> list[float]:
-        """The green line: moving average of the shown bars from the first full window on,
+        """The line: moving average of the shown bars from the first full window on,
         smoothed with a Gaussian of one week. Only full periods count, as for the dashed
         line; the current one is still running."""
         period = PERIODS[self.period]
@@ -642,13 +769,20 @@ class LoadPlot(RangePlot):
         return 1 if self.measure == "hours" else 0
 
     def _redraw(self) -> None:
+        self.sport_filter.set_selected(self.sports)
         period = PERIODS[self.period]
         starts, values = self.bars()
         ends = [period_end(s, self.period) for s in starts]
         x0 = [datetime.combine(s, time()).timestamp() for s in starts]
         x1 = [datetime.combine(e, time()).timestamp() for e in ends]
         gap = period.days * DAY_S / 7
-        self._bars.setOpts(x0=[x + gap for x in x0], x1=[x - gap for x in x1], height=values)
+        _set_stacked(
+            self._bars,
+            [x + gap for x in x0],
+            [x - gap for x in x1],
+            self.sport_bars(),
+            self.sports,
+        )
         self.plot.setLabel("left", f"{self._unit()} / {self.period}")
         moving = self.moving_average()
         middles = [(a + b) / 2 for a, b in zip(x0, x1, strict=True)]
@@ -656,7 +790,7 @@ class LoadPlot(RangePlot):
         if not starts:
             self._average.hide()
             self.legend.clear()
-            self._set_summary("No rides yet.", hint=False)
+            self._set_summary("No activities yet.", hint=False)
             return
         count = len(starts) if self.range_days is None else math.ceil(self.range_days / period.days)
         first = max(0, len(starts) - count)
@@ -672,7 +806,7 @@ class LoadPlot(RangePlot):
         self._average.setVisible(bool(previous))
         parts = []
         if moving:
-            parts.append(f"Green: {self._moving_name()}")
+            parts.append(f"White: {self._moving_name()}")
         if previous:
             parts.append(f"Dashed: {self._average_name().lower()}")
         self.legend.setText("    ".join(parts))

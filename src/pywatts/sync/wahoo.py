@@ -38,10 +38,16 @@ _EXPIRY_MARGIN_S = 120
 _TOKEN_S = 7200
 _LIMIT_S = 300  # shortest window of the request limits
 _ENTRY = ("client_id", "redirect", "verifier", "refresh_token")
-_CYCLING = {0, 11, 12, 13, 14, 15, 16, 17, 49, 61, 64, 68, 70}
-# Running, walking, swimming, snow, skating, water, yoga. Any other type, e.g. a general
-# workout or a fitness machine: the file tells.
-_OTHER = {1, *range(3, 11), *range(25, 42), 46, 56, 66, 67, 71}
+# workout_type_id -> core.sport. Any other type, e.g. a general workout or a fitness
+# machine: the file tells.
+_SPORTS = {
+    **dict.fromkeys((0, 11, 12, 13, 14, 15, 16, 17, 49, 61, 64, 68, 70), "cycling"),
+    **dict.fromkeys((1, 3, 4, 5, 67, 71), "running"),  # road, track, trail, treadmill, ...
+    **dict.fromkeys((6, 7, 8, 9, 10, 56), "hiking"),  # walking, hiking, mountaineering
+    **dict.fromkeys((28, 29, 30), "skiing"),
+    # swimming, snowboarding, skating, water sports, golf, yoga
+    **dict.fromkeys((25, 26, 27, *range(31, 42), 46, 66), "other"),
+}
 
 
 @dataclass(frozen=True)
@@ -272,13 +278,13 @@ def _ride(workout: dict[str, Any]) -> RemoteRide | None:
         return None
     if starts.tzinfo is None:
         starts = starts.replace(tzinfo=UTC)
-    cycling = True if kind in _CYCLING else False if kind in _OTHER else None
+    sport = _SPORTS.get(kind) if isinstance(kind, int) and not isinstance(kind, bool) else None
     title = workout.get("name")
     return RemoteRide(
         str(number),
         starts.astimezone(UTC),
         title if isinstance(title, str) else "",
-        cycling,
+        sport,
         _file_url(workout),
     )
 

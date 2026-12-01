@@ -425,7 +425,7 @@ class PlanPage(QWidget):
         if session is None or session.ended_at_utc is None:
             return None
         day = session.started_at_utc.astimezone().date()
-        return Ride(session.id, day, session.duration_s, session.load)
+        return Ride(session.id, day, session.duration_s, session.load, session.sport)
 
     def _title_of(self, ride: Ride) -> str:
         if ride not in self._titles:
@@ -684,7 +684,7 @@ class PlanPage(QWidget):
         rides = [
             r
             for r in self._plans.rides_between(unit.day - _ONE_DAY, unit.day + _ONE_DAY)
-            if r.session_id not in taken
+            if r.session_id not in taken and r.cycling
         ]
         if not rides:
             raise PlanError("There is no free ride within a day of this unit.")

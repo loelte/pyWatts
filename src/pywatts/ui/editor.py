@@ -47,6 +47,7 @@ FIELD_LABELS = {
     "start": "Start (% FTP)",
     "end": "End (% FTP)",
     "cadence": "Target cadence (rpm, optional)",
+    "hr": "Target heart rate (bpm, optional)",
     "count": "Repeat count",
 }
 

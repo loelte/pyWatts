@@ -37,8 +37,13 @@ FILE = "/download-service/files/activity"
 PER_PAGE = 20  # default of Garmin's client; the most that is allowed is not documented
 _EXPIRY_MARGIN_S = 300
 _LIMIT_S = 900
-_CYCLING = re.compile(r"cycl|bik|ride|bmx")
-_OTHER = re.compile(r"run|walk|hik|swim|strength|yoga|pilates|row|ski|golf|tennis|climb|cardio")
+# Checked in this order: "mountain_biking" is cycling, "skate_skiing" skiing.
+_SPORTS = (
+    ("cycling", re.compile(r"cycl|bik|ride|bmx")),
+    ("running", re.compile(r"run")),
+    ("hiking", re.compile(r"hik|walk|mountaineer|snow_?shoe")),
+    ("skiing", re.compile(r"(?<!water_)(?<!jet_)ski")),
+)
 
 
 class GarminClient:
@@ -180,6 +185,6 @@ def _ride(activity: dict[str, Any]) -> RemoteRide | None:
     if isinstance(kind, dict):
         kind = kind.get("typeKey")
     text = kind.lower() if isinstance(kind, str) else ""
-    cycling = True if _CYCLING.search(text) else False if _OTHER.search(text) else None
+    sport = next((name for name, words in _SPORTS if words.search(text)), "other" if text else None)
     title = activity.get("activityName")
-    return RemoteRide(number, started, title if isinstance(title, str) else "", cycling)
+    return RemoteRide(number, started, title if isinstance(title, str) else "", sport)

@@ -103,3 +103,11 @@ def test_days():
     assert week_start(date(2026, 3, 8)) == date(2026, 3, 2)
     rides = [Ride(1, DAY, 1, 10), Ride(2, DAY, 1, 5), Ride(3, DAY, 1, None)]
     assert daily_loads(rides, DAY - timedelta(days=1), DAY + timedelta(days=1)) == [0, 15, 0]
+
+
+def test_other_sports_never_match():
+    a = unit("a", kind="outdoor", target_s=3600)
+    run = Ride(1, DAY, 3600, 80, "running")
+    assert not run.cycling and Ride(2, DAY, 1, 1).cycling
+    assert match([a], [run]) == []
+    assert match([a], [run, Ride(2, DAY, 3500, None)]) == [("a", 2)]

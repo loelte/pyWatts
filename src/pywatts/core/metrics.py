@@ -161,6 +161,37 @@ def estimated_load(
     return training_load(normalized_power(power), len(power), ftp_w)
 
 
+MAX_HR_INTENSITY = 1.5
+HR_SHARE = 0.5  # of the samples, at least, with heart rate
+
+
+def hr_load(hr: Sequence[float | None], threshold_hr: float, resting_hr: float) -> float | None:
+    """Training load from 1 Hz heart rate, like the power-based one: 100 = one hour at the
+    threshold heart rate. Intensity is the share of the heart rate reserve up to the threshold.
+    Seconds without heart rate count as the average of the others. None: too little heart
+    rate, or limits that make no sense."""
+    if not hr or threshold_hr <= resting_hr:
+        return None
+    known = [h for h in hr if h]
+    if len(known) < len(hr) * HR_SHARE:
+        return None
+    span = threshold_hr - resting_hr
+    mean = average([min(MAX_HR_INTENSITY, max(0.0, (h - resting_hr) / span)) ** 2 for h in known])
+    return len(hr) / 3600 * mean * 100
+
+
+MIN_EFFORT, MAX_EFFORT = 1, 10
+
+
+def effort_intensity(effort: int) -> float:
+    """Perceived effort 1..10 as a fraction of the threshold: 10 = 1.0, 7 = 0.85, 1 = 0.55."""
+    return 0.5 + 0.05 * min(MAX_EFFORT, max(MIN_EFFORT, effort))
+
+
+def effort_load(duration_s: float, effort: int) -> float:
+    return max(0.0, duration_s) / 3600 * effort_intensity(effort) ** 2 * 100
+
+
 def training_load(np_w: float, duration_s: float, ftp_w: int) -> float:
     """100 = one hour at FTP."""
     if ftp_w <= 0:

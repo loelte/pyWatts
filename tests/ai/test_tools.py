@@ -22,7 +22,7 @@ SEGMENTS = [
         "type": "repeat",
         "count": 4,
         "children": [
-            {"type": "steady", "duration_s": 300, "power": 1.0, "cadence": 90},
+            {"type": "steady", "duration_s": 300, "power": 1.0, "cadence": 90, "hr": 150},
             {"type": "steady", "duration_s": 180, "power": 0.5},
         ],
     },
@@ -500,6 +500,9 @@ def test_undo_rules(call, plans, refused):
         [{"type": "steady", "duration_s": 60, "power": 0.5, "start": 0.5}],
         [{"type": "steady", "duration_s": 60, "power": 0.5, "x": 1}],
         [{"type": "steady", "duration_s": 60, "power": 0.5, "cadence": 0}],
+        [{"type": "steady", "duration_s": 60, "power": 0.5, "hr": 29}],
+        [{"type": "ramp", "duration_s": 60, "start": 0.5, "end": 0.6, "hr": 251}],
+        [{"type": "sprint", "duration_s": 60, "hr": 150}],
         [{"type": "ramp", "duration_s": 60, "start": 0.5}],
         [{"type": "ramp", "duration_s": 60, "start": 0.5, "end": 2.6}],
         [{"type": "sprint", "duration_s": 60, "power": 1}],
@@ -800,3 +803,21 @@ def test_rides_from_files_of_services_are_visible(repo, call):
     repo.import_session(found, "wahoo", "sha256:abc", "abc")
     rides = call("list_rides")
     assert rides["total"] == 1 and "not_shared" not in rides
+
+
+def test_other_sports(call, repo):
+    first = ride(repo, -1, seconds=1800, title="Bike")
+    d = TODAY
+    start = datetime(d.year, d.month, d.day, 8).astimezone()
+    samples = [Sample(float(t), None, None, 160, 0, 10.0) for t in range(1200)]
+    found = ImportedRide(start, start + timedelta(seconds=1200), "Run", samples, sport="running")
+    run = repo.import_session(found, "file", "run", "run").session_id
+    rows = {x["id"]: x for x in call("list_rides")["rides"]}
+    assert rows[run]["sport"] == "running" and rows[first]["sport"] == "cycling"
+    assert rows[run].get("normalized_power_w") is None and rows[run]["load"] > 0
+    week = call("get_progress", weeks=1)["weeks"][-1]
+    assert week["by_sport"]["running"]["count"] == 1
+    assert week["by_sport"]["cycling"]["count"] == 1
+    assert week["load"] == pytest.approx(sum(rows[i]["load"] for i in (run, first)), abs=1)
+    unplanned = call("get_calendar", **{"from": day(-1), "to": day()})["unplanned_rides"]
+    assert {u.get("sport") for u in unplanned} == {None, "running"}

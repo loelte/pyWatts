@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from pywatts.core.plan import PlanUnit, Ride, Status, has_sprints, planned_load, status, week_start
+from pywatts.core.sport import CYCLING, LABELS, SPORTS
 from pywatts.core.workout import Workout
 from pywatts.ui import theme
 from pywatts.ui.ride import NO_VALUE
@@ -55,7 +56,10 @@ LOOKS = {
     "rest": Look(theme.PLAN_COLORS["neutral"], None, "", "Rest"),
     "note": Look(theme.PLAN_COLORS["neutral"], None, "", "Note"),
     "ride": Look(None, theme.PLAN_COLORS["neutral"], "+", "Unplanned"),
+    # activities of other sports, never planned
+    **{s: Look(None, theme.SPORT_COLORS[s], "+", LABELS[s]) for s in SPORTS if s != CYCLING},
 }
+OTHER_SPORTS = tuple(s for s in SPORTS if s != CYCLING)
 _BY_STATUS = {
     Status.DONE: "done",
     Status.PARTIAL: "partial",
@@ -63,7 +67,18 @@ _BY_STATUS = {
     Status.SKIPPED: "skipped",
 }
 # The state a day has in the year view, if it has several entries.
-_RANK = ("missed", "indoor", "outdoor", "partial", "done", "ride", "skipped", "rest", "note")
+_RANK = (
+    "missed",
+    "indoor",
+    "outdoor",
+    "partial",
+    "done",
+    "ride",
+    *OTHER_SPORTS,
+    "skipped",
+    "rest",
+    "note",
+)
 
 
 def _luminance(color: str) -> float:
@@ -158,7 +173,7 @@ class Entry:
     def state(self) -> str:
         """Key of LOOKS; the status wins over the kind."""
         if self.unit is None or self.status is None:
-            return "ride"
+            return "ride" if self.ride is None or self.ride.cycling else self.ride.sport
         return _BY_STATUS.get(self.status, self.unit.kind)
 
     @property
@@ -192,7 +207,8 @@ class Entry:
                 f"Planned {hours(self.planned_s)}, load {number(self.planned_load)}{estimate}"
             )
         if self.ride is not None:
-            lines.append(f"Ridden {hours(self.ride.duration_s)}, load {number(self.ride.load)}")
+            verb = "Ridden" if self.ride.cycling else "Done"
+            lines.append(f"{verb} {hours(self.ride.duration_s)}, load {number(self.ride.load)}")
         return "\n".join(lines)
 
 
@@ -217,12 +233,18 @@ class Totals:
     done_load: float = 0.0
     planned: int = 0  # units
     done: int = 0  # rides
+    other_s: float = 0.0  # other sports: never planned
+    other_load: float = 0.0
+    others: int = 0
 
     def text(self) -> str:
-        return (
+        text = (
             f"Planned {hours(self.planned_s)}, load {self.planned_load:.0f}   ·   "
             f"Done {hours(self.done_s)}, load {self.done_load:.0f}"
         )
+        if self.others:
+            text += f"   ·   Other sports {hours(self.other_s)}, load {self.other_load:.0f}"
+        return text
 
 
 @dataclass
@@ -231,7 +253,7 @@ class CalendarData:
     last: date
     today: date
     days: dict[date, list[Entry]] = field(default_factory=dict)
-    rides: list[Ride] = field(default_factory=list)  # all that count as done
+    rides: list[Ride] = field(default_factory=list)  # all that count as done, all sports
 
     def entries(self, day: date) -> list[Entry]:
         return self.days.get(day, [])
@@ -248,7 +270,8 @@ class CalendarData:
             for e in entries
             if e.unit is not None and e.unit.rideable and e.status is not Status.SKIPPED
         ]
-        rides = [r for r in self.rides if first <= r.day <= last]
+        rides = [r for r in self.rides if first <= r.day <= last and r.cycling]
+        others = [r for r in self.rides if first <= r.day <= last and not r.cycling]
         return Totals(
             sum(e.planned_s or 0 for e in units),
             sum(e.planned_load or 0 for e in units),
@@ -256,6 +279,9 @@ class CalendarData:
             sum(r.load or 0 for r in rides),
             len(units),
             len(rides),
+            sum(r.duration_s or 0 for r in others),
+            sum(r.load or 0 for r in others),
+            len(others),
         )
 
 
@@ -286,7 +312,7 @@ def build(
             continue
         owner = owners.get(ride.session_id)
         if owner is None:
-            title = one_line(title_of(ride)) or "Ride"
+            title = one_line(title_of(ride)) or LABELS.get(ride.sport, "Ride")
             data.days.setdefault(ride.day, []).append(Entry(ride.day, title, ride=ride))
         if owner is None or owner in shown or not filtered:
             data.rides.append(ride)

@@ -48,7 +48,7 @@ class RemoteRide:
     external_id: str
     started_at_utc: datetime | None  # None: unknown
     title: str = ""
-    cycling: bool | None = None  # None: the file tells
+    sport: str | None = None  # core.sport name the service reports; the file wins
     ref: str = field(default="", repr=False)  # of the service, e.g. a link
 
 

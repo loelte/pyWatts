@@ -47,7 +47,7 @@ class RideSource(Protocol):
 class ImportSummary:
     imported: int = 0
     duplicates: int = 0
-    skipped: int = 0  # other sports and formats
+    skipped: int = 0  # formats that cannot be imported
     errors: list[str] = field(default_factory=list)
 
 
@@ -103,6 +103,7 @@ class SyncService(QObject):
         self._starter.timeout.connect(self._fetch_waiting)
         rides.session_finished.connect(self._on_ride_finished)
         rides.state_changed.connect(lambda _s: self._bridge.set_riding(self._rides.is_active))
+        bridge.set_riding(rides.is_active)  # a ride that is already on
         bridge.connected_changed.connect(self._on_connected)
         bridge.upload_progress.connect(lambda u: self._guard(lambda: self._store(u)))
         bridge.upload_finished.connect(self._on_upload_finished)

@@ -5,12 +5,17 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 
+from pywatts.core import sport as sports
 from pywatts.core.metrics import (
+    MAX_EFFORT,
+    MIN_EFFORT,
     average,
+    effort_load,
+    hr_load,
     kilojoules,
     normalized_power,
     peak_powers,
@@ -53,13 +58,21 @@ COACH_CONSENT = "coach_consent"  # "1" = the rider agreed to send data to the AI
 COACH_SPLIT = "coach_split"  # "calendar,terminal" widths of the plan page
 DEFAULTS: dict[str, str] = {FTP_W: "200", UNITS: "metric", HR_METHOD: "max"}
 TRACKED = (FTP_W, WEIGHT_KG, RESTING_HR, MAX_HR)  # logged over time in body_metrics
+ANALYSIS_VERSION = "analysis_version"  # of backfill_analysis; "" = before heart rate load
+_ANALYSIS = "2"
+MANUAL = "manual"  # sessions.source of activities entered by hand
+# Without a threshold heart rate in the profile: this share of the reserve.
+THRESHOLD_SHARE = 0.85
+FALLBACK_RESTING_HR = 60
+FALLBACK_MAX_HR = 190
 
 FLUSH_INTERVAL_S = 10
 
 _STATUSES = ("completed", "aborted", "crashed")
 _SESSION_COLUMNS = (
     "id, workout_id, workout_snapshot_json, started_at_utc, ended_at_utc, ftp_w, status, "
-    "avg_power, max_power, avg_hr, duration_s, kj, np, load, weight_kg, source, distance_m"
+    "avg_power, max_power, avg_hr, duration_s, kj, np, load, weight_kg, source, distance_m, "
+    "sport, effort"
 )
 _OVERLAP = 0.5  # of the shorter ride; more than this is the same ride
 
@@ -93,19 +106,67 @@ class SessionRow:
     np: float | None = None  # normalized power
     load: float | None = None  # core.metrics.training_load
     weight_kg: float | None = None  # at the time of the ride
-    source: str = "pywatts"  # pywatts | wahoo | garmin | zwift | file
+    source: str = "pywatts"  # pywatts | wahoo | garmin | zwift | file | manual
     distance_m: float | None = None  # summed from speed; None without speed
+    sport: str = sports.CYCLING  # core.sport.SPORTS
+    effort: int | None = None  # 1..10, of activities entered by hand
+
+    @property
+    def manual(self) -> bool:
+        return self.source == MANUAL
+
+    @property
+    def cycling(self) -> bool:
+        return self.sport == sports.CYCLING
 
 
 @dataclass(frozen=True)
 class ImportedRide:
-    """A ride recorded elsewhere. Samples are 1 Hz ride time, pauses excluded, target_w 0."""
+    """An activity recorded elsewhere. Samples are 1 Hz ride time, pauses excluded, target_w 0.
+    Without samples (e.g. only listed in an export) sport and duration are all it needs;
+    duration_s, distance_m and avg_hr are only used then."""
 
     started_at_utc: datetime
     ended_at_utc: datetime
     title: str
     samples: list[Sample]
     manufacturer: int | None = None  # FIT manufacturer number
+    sport: str = sports.CYCLING
+    duration_s: float | None = None  # moving time; None: from start to end
+    distance_m: float | None = None
+    avg_hr: float | None = None
+
+    @property
+    def summary_duration_s(self) -> float:
+        """Of an activity without samples."""
+        if self.duration_s is not None:
+            return self.duration_s
+        return (self.ended_at_utc - self.started_at_utc).total_seconds()
+
+
+@dataclass(frozen=True)
+class ManualActivity:
+    """An activity entered by hand: no samples. The load comes from the heart rate, if given,
+    else from the effort."""
+
+    sport: str
+    title: str
+    started_at_utc: datetime
+    duration_s: float
+    distance_m: float | None = None
+    avg_hr: float | None = None
+    effort: int | None = None  # 1..10
+
+    def __post_init__(self) -> None:
+        sports.check(self.sport)
+        if not 0 < self.duration_s <= 7 * 86400:
+            raise ValueError("the duration must be above 0 and at most a week")
+        if self.distance_m is not None and not 0 <= self.distance_m < 10_000_000:
+            raise ValueError("invalid distance")
+        if self.avg_hr is not None and not 20 <= self.avg_hr <= 250:
+            raise ValueError("invalid heart rate")
+        if self.effort is not None and not MIN_EFFORT <= self.effort <= MAX_EFFORT:
+            raise ValueError(f"effort must be {MIN_EFFORT} to {MAX_EFFORT}")
 
 
 @dataclass(frozen=True)
@@ -151,6 +212,10 @@ def _utc_text(dt: datetime) -> str:
 
 def _parse_utc(text: str) -> datetime:
     return datetime.fromisoformat(text).astimezone(UTC)
+
+
+def _title(activity: ManualActivity) -> str:
+    return " ".join(activity.title.split()) or sports.LABELS[activity.sport]
 
 
 class Repo:
@@ -360,6 +425,7 @@ class Repo:
             except ValueError:
                 placeholder_id = uuid4()
             workout = Workout("(unreadable workout)", id=placeholder_id)
+        *rest, sport, effort = rest
         return SessionRow(
             session_id,
             workout_id,
@@ -367,6 +433,8 @@ class Repo:
             _parse_utc(started),
             None if ended is None else _parse_utc(ended),
             *rest,
+            sport=sports.known(sport),
+            effort=effort,
         )
 
     def _finalize(
@@ -393,44 +461,152 @@ class Repo:
         self._store_analysis(session_id, samples)
 
     def _store_analysis(self, session_id: int, samples: list[Sample]) -> None:
-        """Normalized power, load and peak powers. Missing power inside a ride counts as 0."""
-        if not any(s.power is not None for s in samples):
-            return
-        segments: dict[int, list[float]] = {}
-        for s in samples:
-            segments.setdefault(s.segment, []).append(float(s.power or 0))
-        np_w = normalized_power([s.power or 0 for s in samples])
-        (ftp,) = self._conn.execute(
-            "SELECT ftp_w FROM sessions WHERE id = ?", (session_id,)
+        """Rides with power: normalized power, load and peak powers; missing power inside a
+        ride counts as 0. Other sports and rides without power: load from the heart rate.
+        Power of other sports is never compared with the FTP of the bike."""
+        ftp, sport, started = self._conn.execute(
+            "SELECT ftp_w, sport, started_at_utc FROM sessions WHERE id = ?", (session_id,)
         ).fetchone()
-        self._conn.execute(
-            "UPDATE sessions SET np = ?, load = ? WHERE id = ?",
-            (np_w, training_load(np_w, len(samples), ftp), session_id),
-        )
         self._conn.execute("DELETE FROM session_peaks WHERE session_id = ?", (session_id,))
-        self._conn.executemany(
-            "INSERT INTO session_peaks (session_id, duration_s, watts) VALUES (?, ?, ?)",
-            [(session_id, d, w) for d, w in peak_powers(list(segments.values())).items()],
+        if sport == sports.CYCLING and any(s.power is not None for s in samples):
+            segments: dict[int, list[float]] = {}
+            for s in samples:
+                segments.setdefault(s.segment, []).append(float(s.power or 0))
+            np_w = normalized_power([s.power or 0 for s in samples])
+            self._conn.execute(
+                "UPDATE sessions SET np = ?, load = ? WHERE id = ?",
+                (np_w, training_load(np_w, len(samples), ftp), session_id),
+            )
+            self._conn.executemany(
+                "INSERT INTO session_peaks (session_id, duration_s, watts) VALUES (?, ?, ?)",
+                [(session_id, d, w) for d, w in peak_powers(list(segments.values())).items()],
+            )
+            return
+        threshold, resting = self._hr_limits(_parse_utc(started).astimezone().date())
+        self._conn.execute(
+            "UPDATE sessions SET np = NULL, load = ? WHERE id = ?",
+            (hr_load([s.hr for s in samples], threshold, resting), session_id),
         )
+
+    def _hr_limits(self, day: date) -> tuple[float, float]:
+        """Threshold and resting heart rate of the day; estimated if not known."""
+        resting = self._metric_on(RESTING_HR, day) or FALLBACK_RESTING_HR
+        maximum = self._metric_on(MAX_HR, day) or FALLBACK_MAX_HR
+        try:
+            threshold = float(self.get_setting(THRESHOLD_HR))
+        except ValueError:
+            threshold = 0.0
+        if not resting < threshold <= 250:
+            threshold = resting + THRESHOLD_SHARE * (max(maximum, resting + 20) - resting)
+        return threshold, resting
 
     def backfill_analysis(self) -> None:
         """Analyse rides recorded by versions without it. Called once at startup."""
         with self._conn:
             rows = self._conn.execute(
                 "SELECT id FROM sessions WHERE ended_at_utc IS NOT NULL AND np IS NULL "
-                "AND avg_power IS NOT NULL"
+                "AND avg_power IS NOT NULL AND sport = 'cycling'"
             ).fetchall()
-            for (session_id,) in rows:
+            if self.get_setting(ANALYSIS_VERSION) != _ANALYSIS:
+                # Heart rate load is new: rides without it, once.
+                rows += self._conn.execute(
+                    "SELECT id FROM sessions WHERE ended_at_utc IS NOT NULL AND load IS NULL "
+                    "AND avg_hr IS NOT NULL AND source != ? "
+                    "AND EXISTS (SELECT 1 FROM samples WHERE session_id = sessions.id)",
+                    (MANUAL,),
+                ).fetchall()
+                self._put_setting(ANALYSIS_VERSION, _ANALYSIS)
+            for session_id in dict.fromkeys(i for (i,) in rows):
                 self._store_analysis(session_id, self.get_samples(session_id))
+
+    # --- other sports, activities entered by hand ---
+
+    def add_manual(self, activity: ManualActivity) -> int:
+        workout = Workout(_title(activity))
+        day = activity.started_at_utc.astimezone().date()
+        ftp = self._metric_on(FTP_W, day) or float(DEFAULTS[FTP_W])
+        with self._conn:
+            cursor = self._conn.execute(
+                "INSERT INTO sessions (workout_id, workout_snapshot_json, started_at_utc, ftp_w, "
+                "weight_kg, status, source) VALUES (?, ?, ?, ?, ?, 'completed', ?)",
+                (
+                    str(workout.id),
+                    to_json(workout),
+                    _utc_text(activity.started_at_utc),
+                    max(1, round(ftp)),
+                    self._metric_on(WEIGHT_KG, day),
+                    MANUAL,
+                ),
+            )
+            assert cursor.lastrowid is not None
+            self._put_manual(cursor.lastrowid, activity, workout)
+        return cursor.lastrowid
+
+    def update_manual(self, session_id: int, activity: ManualActivity) -> None:
+        session = self.get_session(session_id)
+        if session is None or not session.manual:
+            raise ValueError("only activities entered by hand can be changed")
+        workout = Workout(_title(activity), id=session.workout.id)
+        with self._conn:
+            self._put_manual(session_id, activity, workout)
+
+    def _summary_load(
+        self, started: datetime, duration_s: float, avg_hr: float | None
+    ) -> float | None:
+        """Of an activity without samples, from its average heart rate."""
+        if avg_hr is None:
+            return None
+        hr = [avg_hr] * max(1, round(duration_s))
+        return hr_load(hr, *self._hr_limits(started.astimezone().date()))
+
+    def _put_manual(self, session_id: int, activity: ManualActivity, workout: Workout) -> None:
+        load = self._summary_load(activity.started_at_utc, activity.duration_s, activity.avg_hr)
+        if load is None and activity.effort is not None:
+            load = effort_load(activity.duration_s, activity.effort)
+        self._conn.execute(
+            "UPDATE sessions SET workout_snapshot_json = ?, started_at_utc = ?, "
+            "ended_at_utc = ?, duration_s = ?, distance_m = ?, avg_hr = ?, effort = ?, "
+            "sport = ?, load = ? WHERE id = ?",
+            (
+                to_json(workout),
+                _utc_text(activity.started_at_utc),
+                _utc_text(activity.started_at_utc + timedelta(seconds=activity.duration_s)),
+                activity.duration_s,
+                activity.distance_m,
+                activity.avg_hr,
+                activity.effort,
+                activity.sport,
+                load,
+                session_id,
+            ),
+        )
+
+    def edit_imported(self, session_id: int, title: str, sport: str) -> None:
+        """Title and sport of an imported activity, e.g. one a service filed wrongly. A new
+        sport is analysed again."""
+        sports.check(sport)
+        session = self.get_session(session_id)
+        if session is None or session.source == "pywatts" or session.manual:
+            raise ValueError("only imported activities can be changed this way")
+        workout = replace(session.workout, name=title.strip() or session.workout.name)
+        with self._conn:
+            self._conn.execute(
+                "UPDATE sessions SET workout_snapshot_json = ?, sport = ? WHERE id = ?",
+                (to_json(workout), sport, session_id),
+            )
+            samples = self.get_samples(session_id) if sport != session.sport else []
+            if samples:  # without them the load does not depend on the sport
+                self._store_analysis(session_id, samples)
 
     # --- imported rides ---
 
     def import_session(
         self, ride: ImportedRide, source: str, external_id: str, sha256: str
     ) -> ImportOutcome:
-        """Store a ride recorded elsewhere, unless it is known. One transaction."""
-        if not ride.samples:
-            raise ValueError("ride has no samples")
+        """Store an activity recorded elsewhere, unless it is known. One transaction."""
+        sports.check(ride.sport)
+        if not ride.samples and not 0 < ride.summary_duration_s <= 7 * 86400:
+            raise ValueError("activity has neither samples nor a duration")
         with self._conn:
             known = self._conn.execute(
                 "SELECT session_id FROM imports WHERE (source = ? AND external_id = ?) "
@@ -520,7 +696,7 @@ class Repo:
         ftp = self._metric_on(FTP_W, day) or float(DEFAULTS[FTP_W])
         cursor = self._conn.execute(
             "INSERT INTO sessions (workout_id, workout_snapshot_json, started_at_utc, ftp_w, "
-            "weight_kg, status, source) VALUES (?, ?, ?, ?, ?, 'completed', ?)",
+            "weight_kg, status, source, sport) VALUES (?, ?, ?, ?, ?, 'completed', ?, ?)",
             (
                 str(workout.id),
                 to_json(workout),
@@ -528,13 +704,37 @@ class Repo:
                 max(1, round(ftp)),
                 self._metric_on(WEIGHT_KG, day),
                 source,
+                sports.check(ride.sport),
             ),
         )
         session_id = cursor.lastrowid
         assert session_id is not None
+        if not ride.samples:
+            duration = ride.summary_duration_s
+            self._conn.execute(
+                "UPDATE sessions SET ended_at_utc = ?, duration_s = ?, distance_m = ?, "
+                "avg_hr = ?, load = ? WHERE id = ?",
+                (
+                    _utc_text(max(ride.ended_at_utc, ride.started_at_utc)),
+                    duration,
+                    ride.distance_m or None,
+                    ride.avg_hr,
+                    self._summary_load(ride.started_at_utc, duration, ride.avg_hr),
+                    session_id,
+                ),
+            )
+            return session_id
         self._insert_samples(session_id, ride.samples)
         self._finalize(session_id, "completed", ride.ended_at_utc, ride.samples)
         return session_id
+
+    def has_samples(self, session_id: int) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM samples WHERE session_id = ? LIMIT 1", (session_id,)
+            ).fetchone()
+            is not None
+        )
 
     def _metric_on(self, metric: str, day: date) -> float | None:
         """Newest entry up to that day, else the oldest one, else the current setting."""
@@ -598,11 +798,12 @@ class Repo:
         self, since: datetime | None = None, without: Collection[int] = ()
     ) -> dict[int, Peak]:
         """Best per duration over finished rides, optionally only those started since.
-        without: ids of sessions to leave out."""
+        without: ids of sessions to leave out. Cycling only."""
         rows = self._conn.execute(
             "SELECT p.duration_s, p.watts, s.started_at_utc, s.weight_kg, s.id "
             "FROM session_peaks p JOIN sessions s ON s.id = p.session_id "
-            "WHERE s.started_at_utc >= ? ORDER BY p.watts, s.started_at_utc DESC",
+            "WHERE s.started_at_utc >= ? AND s.sport = 'cycling' "
+            "ORDER BY p.watts, s.started_at_utc DESC",
             (_utc_text(since) if since else "",),
         )
         # ascending: the highest (on ties the earliest) ends up in the dict

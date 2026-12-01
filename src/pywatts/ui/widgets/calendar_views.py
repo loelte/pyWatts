@@ -28,6 +28,7 @@ from pywatts.ui import theme
 from pywatts.ui.widgets.calendar_model import (
     LOOKS,
     MONTHS,
+    OTHER_SPORTS,
     WEEKDAYS,
     CalendarData,
     Entry,
@@ -707,7 +708,7 @@ class YearView(CalendarView):
 class Legend(QWidget):
     """Meaning of the colors, on one line; what does not fit is left out."""
 
-    STATES = ("indoor", "outdoor", "done", "partial", "missed", "skipped", "ride")
+    STATES = ("indoor", "outdoor", "done", "partial", "missed", "skipped", "ride", *OTHER_SPORTS)
     _LABELS = {"skipped": "Skipped, rest, note"}
     BOX, SPACE = 16, 14
 

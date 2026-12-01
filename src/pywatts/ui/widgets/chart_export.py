@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import date
 
+import pyqtgraph as pg
 from PyQt6.QtCore import QPointF, QRect, QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen
 
@@ -17,6 +18,7 @@ from pywatts.ui.widgets.power_curve import Chart, LegendEntry
 WIDTH, HEIGHT = 1600, 1000
 MARGIN = 64
 SWATCH = 30  # legend mark width
+PLOT_GAP = 12  # between the plots of one chart
 
 
 def _font(px: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
@@ -66,7 +68,7 @@ def _draw(painter: QPainter, chart: Chart, colors: ChartColors, rider: str, toda
 
     entries = chart.legend_entries()
     if entries:
-        y += _legend(painter, entries, colors, left, y) + 18
+        y += _legend(painter, entries, colors, left, y, right) + 18
 
     footer = _font(15)
     footer_height = QFontMetrics(footer).height()
@@ -93,20 +95,33 @@ def _draw(painter: QPainter, chart: Chart, colors: ChartColors, rider: str, toda
         painter.drawText(QRect(left, bottom, inner, height), flags, summary)
         bottom -= 24
 
-    plot = _plot(chart, colors, inner, bottom - y)
-    painter.drawImage(QPointF(left, y), plot)
+    plots = chart.plots()
+    space = bottom - y - PLOT_GAP * (len(plots) - 1)
+    for plot, share in plots:
+        height = round(space * share)
+        painter.drawImage(QPointF(left, y), _plot(plot, colors, inner, height))
+        y += height + PLOT_GAP
 
 
 def _legend(
-    painter: QPainter, entries: list[LegendEntry], colors: ChartColors, x: int, y: int
+    painter: QPainter,
+    entries: list[LegendEntry],
+    colors: ChartColors,
+    x: int,
+    y: int,
+    right: int = WIDTH - MARGIN,
 ) -> int:
-    """One row of marks and texts; returns its height."""
+    """Rows of marks and texts, wrapped at `right`; returns their height."""
     font = _font(17)
     metrics = QFontMetrics(font)
     height = metrics.height()
+    left, top = x, y
     middle = y + height / 2
     painter.setFont(font)
     for entry in entries:
+        if x > left and x + SWATCH + 10 + metrics.horizontalAdvance(entry.text) > right:
+            x, y = left, y + height + 8
+            middle = y + height / 2
         color = QColor(entry.color)
         if entry.mark == "bar":
             painter.setPen(Qt.PenStyle.NoPen)
@@ -127,15 +142,15 @@ def _legend(
         width = metrics.horizontalAdvance(entry.text)
         painter.drawText(QRect(x, y, width + 2, height), Qt.AlignmentFlag.AlignLeft, entry.text)
         x += width + 36
-    return height
+    return y + height - top
 
 
-def _plot(chart: Chart, colors: ChartColors, width: int, height: int) -> QImage:
+def _plot(plot: pg.PlotWidget, colors: ChartColors, width: int, height: int) -> QImage:
     """The plot laid out at this size. pyqtgraph's exporter draws in export mode: round
     markers instead of the cached ones, which a painter moved on the page would misplace."""
     from pyqtgraph.exporters import ImageExporter  # loads the parameter tree
 
-    item = chart.plot.getPlotItem()
+    item = plot.getPlotItem()
     item.setGeometry(QRectF(0, 0, width, height))
     layout = item.layout
     if layout is not None:
